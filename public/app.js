@@ -834,6 +834,15 @@ async function renderRanking() {
   view.innerHTML = `
     <div class="grid grid-2">
       <div class="card">
+        <h3>Add or remove a role</h3>
+        <p class="muted small">Change one role without replacing other roles. Preview up to 25 users before applying. These are live changes, even if protection dry run is on.</p>
+        <div class="field"><label for="role-users">Usernames or user IDs, one per line or comma-separated</label><textarea id="role-users" rows="5" placeholder="Builderman&#10;1234567"></textarea></div>
+        <div class="field" style="margin-top:12px"><label for="role-action">Action</label><select id="role-action"><option value="add">Add role</option><option value="remove">Remove role</option></select></div>
+        <div class="field" style="margin-top:12px"><label for="role-choice">Role</label><select id="role-choice"><option value="">Choose a role</option>${state.roles.filter((r) => r.rank > 1 && r.rank < 255).map((r) => `<option value="${r.id}">${esc(r.name)} (${r.rank})</option>`).join('')}</select></div>
+        <button class="btn btn-primary btn-block" id="role-preview" style="margin-top:14px">Preview role changes</button>
+        <div id="role-results" aria-live="polite" style="margin-top:14px"></div>
+      </div>
+      <div class="card">
         <h3>Bulk rank</h3>
         <div class="danger-box">Warning: setting a rank replaces a member’s other roles. For role removals, use Raid recovery instead.</div>
         <p class="muted small">Paste usernames or user IDs (one per line, or comma separated).</p>
@@ -865,6 +874,43 @@ async function renderRanking() {
       </div>
     </div>
   `;
+
+  $('#role-preview').addEventListener('click', async (event) => {
+    const users = $('#role-users').value.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
+    const roleId = Number($('#role-choice').value);
+    const operation = $('#role-action').value;
+    if (!users.length || users.length > 25 || !roleId) return toast('Choose a role and 1–25 users', 'error');
+    const groupId = state.groupId;
+    event.currentTarget.disabled = true;
+    try {
+      const preview = await api(`/api/groups/${groupId}/role-operations/preview`, { method: 'POST', body: { users, roleId, operation } });
+      const ready = preview.entries.filter((e) => e.ready);
+      if (!ready.length) {
+        $('#role-results').innerHTML = `<div class="danger-box">No users are ready. ${esc(preview.entries.map((e) => `${e.input}: ${e.reason}`).join(' · '))}</div>`;
+        return;
+      }
+      openModal({
+        title: 'Confirm role changes',
+        bodyHtml: `<div class="danger-box">This will ${esc(operation)} <strong>${esc(preview.role.name)}</strong> ${operation === 'add' ? 'to' : 'from'} ${ready.length} member(s). This is a live change. Verify all users below.</div>
+          <div class="table-wrap"><table><thead><tr><th>User</th><th>Preview</th></tr></thead><tbody>${preview.entries.map((e) => `<tr><td>${esc(e.username ?? e.input ?? e.userId)}${e.userId ? ` · ${esc(e.userId)}` : ''}</td><td>${e.ready ? 'Ready' : `Skipped: ${esc(e.reason)}`}</td></tr>`).join('')}</tbody></table></div>
+          <div class="field"><label for="role-confirm">Type APPLY to confirm</label><input id="role-confirm" type="text" autocomplete="off" /></div>`,
+        footerHtml: '<button class="btn" data-close-modal>Cancel</button><button class="btn btn-danger" id="role-execute">Apply changes</button>',
+        onMount: () => {
+          $$('[data-close-modal]', $('#modal-root')).forEach((el) => el.addEventListener('click', closeModal));
+          $('#role-execute').addEventListener('click', async (click) => {
+            if ($('#role-confirm').value !== 'APPLY') return toast('Type APPLY to confirm', 'error');
+            click.currentTarget.disabled = true;
+            try {
+              const outcome = await api(`/api/groups/${groupId}/role-operations/execute`, { method: 'POST', body: { previewId: preview.previewId, confirmation: 'APPLY' } });
+              closeModal();
+              $('#role-results').innerHTML = `<div class="table-wrap"><table><thead><tr><th>User</th><th>Result</th></tr></thead><tbody>${outcome.results.map((r) => `<tr><td>${esc(r.username ?? r.userId)} · ${esc(r.userId)}</td><td>${esc(r.status)}: ${esc(r.message)}</td></tr>`).join('')}</tbody></table></div>`;
+            } catch (err) { closeModal(); toast(`${err.message} Verify on Roblox before retrying.`, 'error'); }
+          });
+        },
+      });
+    } catch (err) { toast(err.message, 'error'); }
+    finally { event.currentTarget.disabled = false; }
+  });
 
   $('#bulk-go').addEventListener('click', async () => {
     const raw = $('#bulk-users').value.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
@@ -1278,6 +1324,7 @@ async function renderSettings() {
         <div class="row" style="margin-top:10px">
           <input id="api-token" type="text" readonly value="${esc(settings.apiToken)}" class="mono" />
           <button class="btn btn-sm" id="copy-token">Copy</button>
+          <button class="btn btn-danger btn-sm" id="rotate-token">Rotate token</button>
         </div>
         <pre class="mono small" style="background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:12px;overflow-x:auto;margin-top:12px">curl -X POST ${location.origin}/api/bot/rank \\
   -H "Authorization: Bearer $TOKEN" \\
@@ -1379,6 +1426,15 @@ async function renderSettings() {
   $('#copy-token').addEventListener('click', async () => {
     await navigator.clipboard.writeText($('#api-token').value);
     toast('Token copied', 'success');
+  });
+
+  $('#rotate-token').addEventListener('click', async () => {
+    if (!confirm('Rotate the bot API token? Existing bots and scripts will stop working until updated.')) return;
+    try {
+      const result = await api('/api/settings/token/rotate', { method: 'POST', body: {} });
+      $('#api-token').value = result.apiToken;
+      toast('Token rotated. Update your bots and scripts.', 'success');
+    } catch (err) { toast(err.message, 'error'); }
   });
 
   $('#save-poll').addEventListener('click', async () => {

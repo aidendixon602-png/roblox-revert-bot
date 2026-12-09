@@ -314,24 +314,11 @@ export class GroupApi {
     };
   }
 
-  /** Open Cloud membership lookup; returns the membership id used for PATCH. */
-  async findMembership(userId, { scanLimit = 4000 } = {}) {
+  /** Look up an Open Cloud membership by user, preserving its opaque resource ID. */
+  async findMembership(userId) {
     if (!this.apiKey) return null;
-    let pageToken;
-    let scanned = 0;
-    do {
-      const url = new URL(`${this.base.apis}/cloud/v2/groups/${this.groupId}/memberships`);
-      url.searchParams.set('maxPageSize', '100');
-      if (pageToken) url.searchParams.set('pageToken', pageToken);
-      const page = await request(url.toString(), { apiKey: this.apiKey });
-      for (const membership of page?.groupMemberships ?? []) {
-        const id = asId(membership.user);
-        if (id === Number(userId)) return membership;
-      }
-      scanned += page?.groupMemberships?.length ?? 0;
-      pageToken = page?.nextPageToken;
-    } while (pageToken && scanned < scanLimit);
-    return null;
+    const memberships = await this.findMemberships([Number(userId)]);
+    return memberships.get(Number(userId)) ?? null;
   }
 
   /** Find memberships by user ID. Never guess the opaque membership resource ID. */
@@ -367,29 +354,28 @@ export class GroupApi {
 
   /**
    * Set a member's role.
-   * Prefers Open Cloud (API key), falls back to the legacy cookie endpoint.
+   * Uses Open Cloud when an API key is present, otherwise the legacy cookie endpoint.
    */
   async setRank(userId, role, { membership = null } = {}) {
     const roleId = Number(role.id ?? role.roleId);
     if (this.apiKey) {
-      const membershipId = membership ? asId(membership.path ?? membership.name) : null;
-      const target = membershipId ?? Number(userId);
-      try {
-        const data = await request(`${this.base.apis}/cloud/v2/groups/${this.groupId}/memberships/${target}`, {
-          method: 'PATCH',
-          apiKey: this.apiKey,
-          body: { role: `groups/${this.groupId}/roles/${roleId}` },
-        });
-        return { via: 'cloud', data };
-      } catch (err) {
-        if (!this.cookie) throw err;
+      const found = membership ?? await this.findMembership(userId);
+      const path = String(found?.path ?? found?.name ?? '');
+      if (found?.user !== `users/${Number(userId)}` || !new RegExp(`^groups/${this.groupId}/memberships/[A-Za-z0-9_-]+$`).test(path)) {
+        throw new RobloxError('Membership not found or invalid; no rank change made.');
       }
+      // Do not retry ambiguous writes or silently fall back to a different credential.
+      const data = await request(`${this.base.apis}/cloud/v2/${path}`, {
+        method: 'PATCH', apiKey: this.apiKey,
+        body: { role: `groups/${this.groupId}/roles/${roleId}` }, retries: 0,
+      });
+      return { via: 'cloud', data };
     }
     if (this.cookie) {
       const data = await request(`${this.base.groups}/v1/groups/${this.groupId}/users/${userId}`, {
         method: 'PATCH',
         cookie: this.cookie,
-        body: { roleId },
+        body: { roleId }, retries: 0,
       });
       return { via: 'cookie', data };
     }
@@ -399,21 +385,22 @@ export class GroupApi {
     );
   }
 
-  /** Add one role without replacing a member's other roles. */
-  async assignRole(membership, roleId) {
-    if (!this.apiKey) throw new RobloxError('Role recovery requires an Open Cloud API key.', { status: 401 });
+  /** Change one role without replacing a member's other roles. */
+  async changeRole(membership, roleId, operation) {
+    if (!this.apiKey) throw new RobloxError('Role changes require an Open Cloud API key.', { status: 401 });
     const path = String(membership?.path ?? membership?.name ?? '');
-    const match = new RegExp(`^groups/${this.groupId}/memberships/([A-Za-z0-9_-]+)$`).exec(path);
-    if (!match || !Number.isSafeInteger(Number(roleId)) || Number(roleId) <= 0) {
-      throw new RobloxError('Invalid membership or role; no change made.');
+    if (!new RegExp(`^groups/${this.groupId}/memberships/[A-Za-z0-9_-]+$`).test(path) ||
+        !Number.isSafeInteger(Number(roleId)) || Number(roleId) <= 0 || !['add', 'remove'].includes(operation)) {
+      throw new RobloxError('Invalid membership, role, or operation; no change made.');
     }
-    return request(`${this.base.apis}/cloud/v2/${path}:assignRole`, {
+    return request(`${this.base.apis}/cloud/v2/${path}:${operation === 'add' ? 'assignRole' : 'unassignRole'}`, {
       method: 'POST', apiKey: this.apiKey,
-      body: { role: `groups/${this.groupId}/roles/${Number(roleId)}` },
-      // A timeout is ambiguous. Do not automatically retry a write.
-      retries: 0,
+      body: { role: `groups/${this.groupId}/roles/${Number(roleId)}` }, retries: 0,
     });
   }
+
+  async assignRole(membership, roleId) { return this.changeRole(membership, roleId, 'add'); }
+  async unassignRole(membership, roleId) { return this.changeRole(membership, roleId, 'remove'); }
 
   /** Kick a member. Open Cloud has no kick endpoint yet, so a cookie is required. */
   async kick(userId) {

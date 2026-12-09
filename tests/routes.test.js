@@ -109,6 +109,7 @@ test('kick calls the legacy endpoint with the stored cookie', async () => {
 });
 
 test('audit entries can be reverted by id', async () => {
+  mockRoblox.state.members.set(42, { userId: 42, roleId: 4 });
   ctx.store.insertAction(555, {
     actionType: 'ChangeRank',
     actorId: 10,
@@ -136,6 +137,7 @@ test('audit entries can be reverted by id', async () => {
 });
 
 test('panic revert undoes a whole window', async () => {
+  mockRoblox.state.members.set(77, { userId: 77, roleId: 4 });
   ctx.store.insertAction(555, {
     actionType: 'ChangeRank',
     actorId: 66,
