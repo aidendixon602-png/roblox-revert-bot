@@ -21,6 +21,8 @@ class El {
     this.style = {};
     this.value = '';
     this.checked = false;
+    this.attributes = {};
+    this.listeners = {};
     this.classList = {
       _s: new Set(),
       add: (...c) => c.forEach((x) => this.classList._s.add(x)),
@@ -33,7 +35,10 @@ class El {
   set innerHTML(v) { this._html = String(v); }
   get textContent() { return this._html.replace(/<[^>]*>/g, ''); }
   set textContent(v) { this._html = String(v); }
-  addEventListener() {}
+  addEventListener(type, handler) { (this.listeners[type] ??= []).push(handler); }
+  dispatch(type, event = {}) { (this.listeners[type] ?? []).forEach((handler) => handler(event)); }
+  setAttribute(name, value) { this.attributes[name] = String(value); }
+  getAttribute(name) { return this.attributes[name] ?? null; }
   querySelector() { return new El(); }
   querySelectorAll() { return []; }
   appendChild(c) { this.children.push(c); }
@@ -86,6 +91,18 @@ await new Promise((r) => setTimeout(r, 800));
 
 const pages = ['overview', 'audit', 'members', 'ranking', 'alerts', 'protection', 'joingate', 'settings'];
 let failures = 0;
+const menu = document.querySelector('#menu-btn');
+const app = document.querySelector('#app-view');
+menu.dispatch('click');
+if (!app.classList.contains('menu-open') || menu.getAttribute('aria-expanded') !== 'true') {
+  console.error('FAIL mobile menu did not open');
+  failures++;
+} else console.log('ok   mobile menu opens');
+document.querySelector('#nav-backdrop').dispatch('click');
+if (app.classList.contains('menu-open') || menu.getAttribute('aria-expanded') !== 'false') {
+  console.error('FAIL mobile menu did not close');
+  failures++;
+} else console.log('ok   mobile menu closes');
 for (const page of pages) {
   location.hash = `#/${page}`;
   win.fire();

@@ -89,6 +89,40 @@ document.addEventListener('keydown', (e) => {
   if (e.key === 'Escape') closeModal();
 });
 
+// Mobile navigation uses the same sidebar as desktop, so all controls remain available.
+const menuButton = $('#menu-btn');
+function setMenuOpen(open, restoreFocus = false) {
+  $('#app-view').classList.toggle('menu-open', open);
+  document.body.classList.toggle('nav-open', open);
+  menuButton.setAttribute('aria-expanded', String(open));
+  menuButton.setAttribute('aria-label', open ? 'Close navigation' : 'Open navigation');
+  if (open) $('#group-select').focus();
+  else if (restoreFocus) menuButton.focus();
+}
+menuButton.addEventListener('click', () => setMenuOpen(!$('#app-view').classList.contains('menu-open')));
+$('#nav-backdrop').addEventListener('click', () => setMenuOpen(false, true));
+$('.nav').addEventListener('click', (event) => {
+  if (event.target.closest('a')) setMenuOpen(false);
+});
+$('#sidebar').addEventListener('keydown', (event) => {
+  if (event.key !== 'Tab' || !$('#app-view').classList.contains('menu-open')) return;
+  const focusable = $$('button:not(:disabled), select:not(:disabled), a[href]', $('#sidebar'));
+  if (!focusable.length) return;
+  if (event.shiftKey && document.activeElement === focusable[0]) {
+    event.preventDefault();
+    focusable[focusable.length - 1].focus();
+  } else if (!event.shiftKey && document.activeElement === focusable[focusable.length - 1]) {
+    event.preventDefault();
+    focusable[0].focus();
+  }
+});
+document.addEventListener('keydown', (event) => {
+  if (event.key === 'Escape' && $('#app-view').classList.contains('menu-open')) setMenuOpen(false, true);
+});
+window.addEventListener('resize', () => {
+  if (window.innerWidth > 800 && $('#app-view').classList.contains('menu-open')) setMenuOpen(false);
+});
+
 // ---------------------------------------------------------------------------
 // Auth
 // ---------------------------------------------------------------------------
@@ -107,6 +141,7 @@ async function boot() {
 }
 
 function showLogin() {
+  setMenuOpen(false);
   $('#app-view').classList.add('hidden');
   $('#login-view').classList.remove('hidden');
   const saved = localStorage.getItem('rb:lastUser');
@@ -177,7 +212,7 @@ function openAddGroup() {
       <div class="field">
         <label>.ROBLOSECURITY cookie <span class="muted">(optional)</span></label>
         <input id="ag-cookie" type="password" placeholder="only needed for kicking members" />
-        <span class="hint">Roblox has no Open Cloud kick endpoint. Store a bot account's cookie here only if you need kicks/rejoins. It is encrypted at rest and never sent to the browser.</span>
+        <span class="hint">Roblox has no Open Cloud kick endpoint. Store a bot account's cookie here only if you need kicks/rejoins. It is stored unencrypted in the local database and never sent to the browser.</span>
       </div>
       <div class="field">
         <label>Discord/Slack webhook <span class="muted">(optional)</span></label>
