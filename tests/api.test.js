@@ -1,0 +1,166 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+// Environment must be set before config.js is evaluated, so import dynamically.
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'revert-bot-test-'));
+process.env.ADMIN_PASSWORD = 'test-password-123';
+process.env.ADMIN_USER = 'tester';
+process.env.POLL_INTERVAL_SECONDS = '3600';
+process.env.DATA_DIR = tmpDir;
+const { startServer } = await import('../src/server.js');
+
+let ctx;
+let base;
+
+test.before(async () => {
+  ctx = await startServer({ port: 0, host: '127.0.0.1', dbFile: path.join(tmpDir, 'test.db') });
+  base = `http://127.0.0.1:${ctx.port}`;
+});
+
+test.after(async () => {
+  ctx.monitor.stop();
+  await new Promise((resolve) => ctx.server.close(resolve));
+  ctx.store.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+async function call(pathname, { method = 'GET', body, cookie } = {}) {
+  const res = await fetch(`${base}${pathname}`, {
+    method,
+    headers: {
+      ...(body ? { 'Content-Type': 'application/json' } : {}),
+      ...(cookie ? { Cookie: cookie } : {}),
+    },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let data;
+  try {
+    data = JSON.parse(text);
+  } catch {
+    data = text;
+  }
+  return { res, data };
+}
+
+async function loginCookie() {
+  const res = await fetch(`${base}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'tester', password: 'test-password-123' }),
+  });
+  assert.equal(res.status, 200);
+  const raw = res.headers.get('set-cookie');
+  return raw.split(';')[0];
+}
+
+test('health endpoint is public', async () => {
+  const { res, data } = await call('/api/health');
+  assert.equal(res.status, 200);
+  assert.equal(data.ok, true);
+});
+
+test('unauthenticated API access is rejected', async () => {
+  const { res } = await call('/api/overview');
+  assert.equal(res.status, 401);
+});
+
+test('login rejects bad credentials', async () => {
+  const res = await fetch(`${base}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'tester', password: 'wrong' }),
+  });
+  assert.equal(res.status, 401);
+});
+
+test('authenticated overview works after login', async () => {
+  const cookie = await loginCookie();
+  const { res, data } = await call('/api/overview', { cookie });
+  assert.equal(res.status, 200);
+  assert.ok(Array.isArray(data.groups));
+});
+
+test('group lifecycle: create, patch policy, list, delete', async () => {
+  const cookie = await loginCookie();
+  const created = await call('/api/groups', {
+    method: 'POST',
+    body: { groupId: 12345, name: 'Offline Test Group' },
+    cookie,
+  });
+  assert.equal(created.res.status, 201);
+  assert.equal(created.data.id, 12345);
+
+  const patched = await call('/api/groups/12345', {
+    method: 'PATCH',
+    body: { policy: { mode: 'revert', massRankThreshold: 4, protectedRank: 210, trustedActorIds: [1, 2] } },
+    cookie,
+  });
+  assert.equal(patched.res.status, 200);
+  assert.equal(patched.data.policy.mode, 'revert');
+  assert.equal(patched.data.policy.massRankThreshold, 4);
+  assert.equal(patched.data.policy.protectedRank, 210);
+  assert.deepEqual(patched.data.policy.trustedActorIds, [1, 2]);
+  // unspecified keys keep defaults
+  assert.equal(patched.data.policy.massKickThreshold, 3);
+
+  const detail = await call('/api/groups/12345', { cookie });
+  assert.equal(detail.res.status, 200);
+  assert.equal(detail.data.hasApiKey, false);
+
+  const removed = await call('/api/groups/12345', { method: 'DELETE', cookie });
+  assert.equal(removed.res.status, 200);
+
+  const list = await call('/api/groups', { cookie });
+  assert.equal(list.data.length, 0);
+});
+
+test('policy validation rejects nonsense', async () => {
+  const cookie = await loginCookie();
+  await call('/api/groups', { method: 'POST', body: { groupId: 777 }, cookie });
+  const res = await call('/api/groups/777', { method: 'PATCH', body: { policy: { mode: 'bogus' } }, cookie });
+  assert.equal(res.res.status, 400);
+  await call('/api/groups/777', { method: 'DELETE', cookie });
+});
+
+test('bot API requires a bearer token', async () => {
+  const { res } = await call('/api/bot/groups');
+  assert.equal(res.status, 401);
+
+  const cookie = await loginCookie();
+  const settings = await call('/api/settings', { cookie });
+  const token = settings.data.apiToken;
+
+  const authed = await fetch(`${base}/api/bot/groups`, { headers: { Authorization: `Bearer ${token}` } });
+  assert.equal(authed.status, 200);
+  assert.ok(Array.isArray(await authed.json()));
+
+  const wrong = await fetch(`${base}/api/bot/groups`, { headers: { Authorization: 'Bearer nope' } });
+  assert.equal(wrong.status, 401);
+});
+
+test('csrf: cross-origin write is blocked', async () => {
+  const cookie = await loginCookie();
+  const res = await fetch(`${base}/api/groups`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: 'https://evil.example' },
+    body: JSON.stringify({ groupId: 555 }),
+  });
+  assert.equal(res.status, 403);
+});
+
+test('unknown API route returns 404 JSON', async () => {
+  const { res, data } = await call('/api/nope');
+  assert.equal(res.status, 404);
+  assert.ok(data.error);
+});
+
+test('dashboard HTML is served', async () => {
+  const res = await fetch(`${base}/`);
+  assert.equal(res.status, 200);
+  const html = await res.text();
+  assert.match(html, /Revert Bot/);
+});

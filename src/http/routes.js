@@ -1,0 +1,580 @@
+// REST API for the dashboard + bot integrations.
+import { Router, HttpError, readJsonBody, sendJson, sendText } from './router.js';
+import {
+  login,
+  logout,
+  setSessionCookie,
+  clearSessionCookie,
+  getSession,
+  requireAuth,
+  csrfGuard,
+  changePassword,
+  ensureApiToken,
+  apiTokenMatches,
+} from './auth.js';
+import { GroupApi, resolveUser, getUserThumbnails, getGroupIcon } from '../roblox/client.js';
+import { DEFAULT_POLICY } from '../db.js';
+import { RevertEngine } from '../revert.js';
+import { maybeNotify } from '../notify.js';
+import { toCsv, parseDuration, safeJsonParse } from '../util.js';
+import { logger } from '../logger.js';
+
+const RANK_ACTIONS = ['ChangeRank', 'RemoveMember', 'BanMember', 'AcceptJoinRequest', 'DeclineJoinRequest', 'JoinGroup', 'LeaveGroup', 'BanMember', 'UnbanMember'];
+
+export function buildRoutes({ store, monitor, config }) {
+  const r = new Router();
+  const reverter = new RevertEngine({ store, logger });
+
+  const freshGroup = (id) => {
+    const group = store.getGroup(id);
+    if (!group) throw new HttpError(404, 'Group not configured');
+    group.roles = store.listRoles(group.id).map((row) => ({ ...row, id: row.role_id }));
+    return group;
+  };
+
+  // ---- health (public, for uptime checks) ----
+  r.get('/api/health', async (ctx) => {
+    sendJson(ctx.res, 200, {
+      ok: true,
+      uptimeSeconds: Math.round(process.uptime()),
+      groups: store.listGroups().length,
+      lastMonitorRun: monitor.lastRun,
+      demo: config.demo,
+    });
+  });
+
+  // ---- auth ----
+  r.post('/api/login', csrfGuard, async (ctx) => {
+    const body = await readJsonBody(ctx.req);
+    const ip = ctx.req.socket.remoteAddress ?? 'unknown';
+    const { token, user } = login(store, body.username, body.password, ip);
+    setSessionCookie(ctx.res, token);
+    sendJson(ctx.res, 200, { ok: true, user });
+  });
+
+  r.post('/api/logout', async (ctx) => {
+    const session = getSession(ctx.req);
+    if (session) logout(session.token);
+    clearSessionCookie(ctx.res);
+    sendJson(ctx.res, 200, { ok: true });
+  });
+
+  r.get('/api/me', async (ctx) => {
+    const session = getSession(ctx.req);
+    sendJson(ctx.res, 200, { authenticated: Boolean(session), user: session?.user ?? null });
+  });
+
+  r.post('/api/password', requireAuth, csrfGuard, async (ctx) => {
+    const body = await readJsonBody(ctx.req);
+    changePassword(store, body.currentPassword, body.newPassword);
+    clearSessionCookie(ctx.res);
+    sendJson(ctx.res, 200, { ok: true });
+  });
+
+  // ---- overview ----
+  r.get('/api/overview', requireAuth, async (ctx) => {
+    const groups = store.listGroups();
+    const since = new Date(Date.now() - 24 * 3600_000).toISOString();
+    const rows = groups.map((group) => {
+      const alerts = store.listAlerts({ groupId: group.id, limit: 5, acknowledged: 0 });
+      return {
+        id: group.id,
+        name: group.name,
+        iconUrl: group.iconUrl,
+        enabled: group.enabled,
+        mode: group.policy.mode,
+        lastPolledAt: group.lastPolledAt,
+        lastError: group.lastError,
+        memberCount: store.countMembers(group.id),
+        actions24h: store.countActionsSince(group.id, since),
+        openAlerts: alerts.length,
+        topAlerts: alerts,
+      };
+    });
+    sendJson(ctx.res, 200, {
+      groups: rows,
+      recentAlerts: store.listAlerts({ limit: 20 }),
+      recentReverts: store.listReverts({ limit: 20 }),
+      monitor: {
+        lastRun: monitor.lastRun,
+        intervalSeconds: Math.round(monitor.pollIntervalMs / 1000),
+        alertsSinceStart: monitor.alertsSinceStart,
+      },
+    });
+  });
+
+  // ---- groups ----
+  r.get('/api/groups', requireAuth, async (ctx) => {
+    sendJson(
+      ctx.res,
+      200,
+      store.listGroups().map((g) => ({
+        ...g,
+        apiKey: g.apiKey ? '••••••••' : null,
+        cookie: g.cookie ? '••••••••' : null,
+        memberCount: store.countMembers(g.id),
+      })),
+    );
+  });
+
+  r.post('/api/groups', requireAuth, csrfGuard, async (ctx) => {
+    const body = await readJsonBody(ctx.req);
+    const groupId = Number(body.groupId ?? body.id);
+    if (!Number.isInteger(groupId) || groupId <= 0) throw new HttpError(400, 'A numeric Roblox group id is required');
+    const existing = store.getGroup(groupId);
+    if (existing) throw new HttpError(409, 'That group is already configured');
+    const group = store.upsertGroup({
+      id: groupId,
+      name: body.name ?? null,
+      apiKey: body.apiKey ?? null,
+      cookie: body.cookie ?? null,
+      webhookUrl: body.webhookUrl ?? null,
+      policy: body.policy ?? {},
+    });
+    // Probe the group so the dashboard shows a name/icon right away.
+    try {
+      const info = await new GroupApi(group).getGroupInfo();
+      const icon = await getGroupIcon(groupId).catch(() => null);
+      store.updateGroupState(groupId, { name: info?.name ?? null, iconUrl: icon });
+    } catch (err) {
+      logger.warn(`Could not fetch info for group ${groupId}: ${err.message}`);
+    }
+    sendJson(ctx.res, 201, { ...store.getGroup(groupId), apiKey: undefined, cookie: undefined });
+  });
+
+  r.get('/api/groups/:id', requireAuth, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    sendJson(ctx.res, 200, {
+      ...group,
+      apiKey: group.apiKey ? '••••••••' : null,
+      cookie: group.cookie ? '••••••••' : null,
+      hasApiKey: Boolean(group.apiKey),
+      hasCookie: Boolean(group.cookie),
+      memberCount: store.countMembers(group.id),
+      roleList: group.roles.sort((a, b) => b.rank - a.rank),
+      recovery: store.listRecovery(group.id),
+      joinRequests: null,
+    });
+  });
+
+  r.patch('/api/groups/:id', requireAuth, csrfGuard, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    const body = await readJsonBody(ctx.req);
+    const patch = {};
+    if (body.name !== undefined) patch.name = body.name;
+    if (body.enabled !== undefined) patch.enabled = Boolean(body.enabled);
+    if (body.webhookUrl !== undefined) patch.webhookUrl = body.webhookUrl || null;
+    if (body.apiKey !== undefined && body.apiKey !== '••••••••') patch.apiKey = body.apiKey || null;
+    if (body.cookie !== undefined && body.cookie !== '••••••••') patch.cookie = body.cookie || null;
+    if (body.policy) patch.policy = sanitizePolicy(body.policy);
+    const updated = store.upsertGroup({ id: group.id, ...patch });
+    sendJson(ctx.res, 200, { ...updated, apiKey: updated.apiKey ? '••••••••' : null, cookie: updated.cookie ? '••••••••' : null });
+  });
+
+  r.delete('/api/groups/:id', requireAuth, csrfGuard, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    store.deleteGroup(group.id);
+    sendJson(ctx.res, 200, { ok: true });
+  });
+
+  r.post('/api/groups/:id/test', requireAuth, csrfGuard, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    const api = new GroupApi(group);
+    const results = [];
+    const check = async (label, fn) => {
+      try {
+        const value = await fn();
+        results.push({ label, ok: true, detail: value });
+      } catch (err) {
+        results.push({ label, ok: false, detail: err.message });
+      }
+    };
+    await check('Group info (public)', async () => (await api.getGroupInfo())?.name ?? 'ok');
+    await check('Roles', async () => `${(await api.getRoles()).length} roles`);
+    await check('Audit log', async () => `${(await api.fetchAuditLog({ limit: 10 })).entries.length} entries`);
+    await check('Member list', async () => `${(await api.listMembersPage()).members.length} sampled`);
+    if (group.apiKey) await check('Open Cloud key', async () => ((await api.countCloudMemberships(1)) ? 'reachable' : 'reachable'));
+    sendJson(ctx.res, 200, { results, canWrite: api.canWriteCloud || api.canCookie });
+  });
+
+  r.post('/api/groups/:id/sync', requireAuth, csrfGuard, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    const api = new GroupApi(group);
+    const roles = await api.getRoles();
+    store.replaceRoles(group.id, roles);
+    let cursor = null;
+    let count = 0;
+    const maxPages = Number(ctx.query.get('pages') ?? 20);
+    for (let page = 0; page < maxPages; page += 1) {
+      const { members, next } = await api.listMembersPage(cursor);
+      const enriched = members.map((m) => {
+        const role = roles.find((role) => role.id === m.roleId);
+        return { ...m, rank: role?.rank ?? m.rank, roleName: role?.name ?? m.roleName };
+      });
+      store.upsertMembers(group.id, enriched);
+      count += enriched.length;
+      cursor = next;
+      if (!cursor) break;
+    }
+    sendJson(ctx.res, 200, { ok: true, roles: roles.length, members: count, complete: !cursor });
+  });
+
+  // ---- roles ----
+  r.get('/api/groups/:id/roles', requireAuth, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    sendJson(ctx.res, 200, store.listRoles(group.id));
+  });
+
+  // ---- members ----
+  r.get('/api/groups/:id/members', requireAuth, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    const { rows, total } = store.listMembers(group.id, {
+      search: ctx.query.get('search'),
+      rank: ctx.query.get('rank'),
+      limit: ctx.query.get('limit') ?? 100,
+      offset: ctx.query.get('offset') ?? 0,
+    });
+    const thumbs = await getUserThumbnails(rows.map((row) => row.user_id)).catch(() => ({}));
+    sendJson(ctx.res, 200, {
+      total,
+      members: rows.map((row) => ({
+        userId: row.user_id,
+        username: row.username,
+        displayName: row.display_name,
+        roleId: row.role_id,
+        roleName: row.role_name,
+        rank: row.rank,
+        thumb: thumbs[row.user_id] ?? null,
+        lastSyncedAt: row.last_synced_at,
+      })),
+    });
+  });
+
+  // ---- audit log ----
+  r.get('/api/groups/:id/audit', requireAuth, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    const filters = {
+      actionType: ctx.query.get('actionType') || undefined,
+      actorId: ctx.query.get('actorId') || undefined,
+      targetId: ctx.query.get('targetId') || undefined,
+      flagged: ctx.query.get('flagged') ?? undefined,
+      search: ctx.query.get('search') || undefined,
+      revertStatus: ctx.query.get('revertStatus') || undefined,
+      limit: ctx.query.get('limit') ?? 50,
+      offset: ctx.query.get('offset') ?? 0,
+    };
+    if (ctx.query.get('days')) {
+      filters.since = new Date(Date.now() - Number(ctx.query.get('days')) * 86_400_000).toISOString();
+    }
+    const { rows, total } = store.listActions(group.id, filters);
+    sendJson(ctx.res, 200, { total, actions: rows });
+  });
+
+  r.get('/api/groups/:id/audit/export', requireAuth, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    const { rows } = store.listActions(group.id, { limit: 500, ...readFilters(ctx) });
+    const columns = [
+      'id',
+      'created_at',
+      'action_type',
+      'actor_id',
+      'actor_name',
+      'target_id',
+      'target_name',
+      'old_role_name',
+      'new_role_name',
+      'description',
+      'flagged',
+      'flag_reason',
+      'revert_status',
+    ];
+    sendText(ctx.res, 200, toCsv(rows, columns), 'text/csv; charset=utf-8', {
+      'Content-Disposition': `attachment; filename="audit-group-${group.id}.csv"`,
+    });
+  });
+
+  r.post('/api/groups/:id/audit/pull', requireAuth, csrfGuard, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    await monitor.pollGroup(group);
+    const { total } = store.listActions(group.id, { limit: 1 });
+    sendJson(ctx.res, 200, { ok: true, total });
+  });
+
+  // ---- reverts ----
+  r.post('/api/groups/:id/audit/:actionId/revert', requireAuth, csrfGuard, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    const action = store.getAction(ctx.params.actionId);
+    if (!action || action.group_id !== group.id) throw new HttpError(404, 'Action not found');
+    const body = await readJsonBody(ctx.req);
+    const result = await reverter.revertAction({ group, action, automated: false, dryRun: body.dryRun });
+    sendJson(ctx.res, result.ok ? 200 : 422, result);
+  });
+
+  r.post('/api/groups/:id/revert-actor', requireAuth, csrfGuard, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    const body = await readJsonBody(ctx.req);
+    if (!body.actorId) throw new HttpError(400, 'actorId is required');
+    const ms = parseDuration(body.window ?? '30m') ?? 30 * 60_000;
+    const results = await reverter.revertActorBurst({
+      group,
+      actorId: Number(body.actorId),
+      sinceIso: new Date(Date.now() - ms).toISOString(),
+      automated: false,
+    });
+    sendJson(ctx.res, 200, { results, reverted: results.filter((x) => x.ok).length });
+  });
+
+  r.post('/api/groups/:id/panic', requireAuth, csrfGuard, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    const body = await readJsonBody(ctx.req);
+    const ms = parseDuration(body.window ?? '15m') ?? 15 * 60_000;
+    const sinceIso = new Date(Date.now() - ms).toISOString();
+    const results = await reverter.revertRecent({ group, sinceIso, automated: false });
+    store.addAlert({
+      groupId: group.id,
+      severity: 'warning',
+      kind: 'panic',
+      title: `Panic revert run over the last ${Math.round(ms / 60000)} min`,
+      detail: `${results.filter((x) => x.ok).length}/${results.length} action(s) reverted.`,
+    });
+    sendJson(ctx.res, 200, { results, reverted: results.filter((x) => x.ok).length });
+  });
+
+  r.get('/api/groups/:id/reverts', requireAuth, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    sendJson(ctx.res, 200, store.listReverts({ groupId: group.id, limit: ctx.query.get('limit') ?? 100 }));
+  });
+
+  r.get('/api/groups/:id/recovery', requireAuth, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    sendJson(ctx.res, 200, store.listRecovery(group.id, ctx.query.get('status') ?? 'pending'));
+  });
+
+  r.post('/api/groups/:id/recovery/:recoveryId/restore', requireAuth, csrfGuard, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    const entries = store.listRecovery(group.id, 'pending');
+    const entry = entries.find((row) => String(row.id) === String(ctx.params.recoveryId));
+    if (!entry) throw new HttpError(404, 'Recovery entry not found');
+    const action = entry.action_id ? store.getAction(entry.action_id) : null;
+    if (!action) throw new HttpError(400, 'The original action no longer exists');
+    const result = await reverter.restoreMember({ group, action, automated: false });
+    sendJson(ctx.res, result.ok ? 200 : 422, result);
+  });
+
+  r.post('/api/groups/:id/recovery/:recoveryId/dismiss', requireAuth, csrfGuard, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    store.resolveRecovery(Number(ctx.params.recoveryId), 'dismissed');
+    sendJson(ctx.res, 200, { ok: true });
+  });
+
+  // ---- ranking ----
+  r.post('/api/groups/:id/rank', requireAuth, csrfGuard, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    const body = await readJsonBody(ctx.req);
+    const role = resolveRole(group, body);
+    if (!role) throw new HttpError(400, 'Provide roleId, rank or role name');
+    const users = Array.isArray(body.users) ? body.users : [];
+    if (!users.length) throw new HttpError(400, 'Provide at least one user (userId or username)');
+    const api = new GroupApi(group);
+    const results = [];
+    for (const raw of users.slice(0, 100)) {
+      const entry = normalizeUserInput(raw);
+      if (!entry) {
+        results.push({ input: raw, ok: false, error: 'Invalid user entry (need a numeric userId or a username)' });
+        continue;
+      }
+      try {
+        const user = await resolveUser(entry);
+        if (!user) throw new Error('User not found');
+        if (group.policy.watchTargetIds.map(Number).includes(Number(user.userId)) && !body.force) {
+          throw new Error('User is on the watch list. Pass force to override.');
+        }
+        const membership = await api.findMembership(user.userId).catch(() => null);
+        await api.setRank(user.userId, role, { membership });
+        store.upsertMembers(group.id, [
+          { userId: user.userId, username: user.username, displayName: user.displayName, roleId: role.id, roleName: role.name, rank: role.rank },
+        ]);
+        results.push({ ...user, ok: true, role: role.name });
+      } catch (err) {
+        results.push({ ...entry, ok: false, error: err.message });
+      }
+    }
+    sendJson(ctx.res, 200, { results, role: { id: role.id, name: role.name, rank: role.rank } });
+  });
+
+  r.post('/api/groups/:id/kick', requireAuth, csrfGuard, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    const body = await readJsonBody(ctx.req);
+    const api = new GroupApi(group);
+    const users = (Array.isArray(body.users) ? body.users : [body.userId]).filter((u) => u !== undefined && u !== null);
+    const results = [];
+    for (const raw of users.slice(0, 50)) {
+      const entry = normalizeUserInput(raw);
+      if (!entry) {
+        results.push({ input: raw, ok: false, error: 'Invalid user entry' });
+        continue;
+      }
+      try {
+        const user = await resolveUser(entry);
+        if (!user) throw new Error('User not found');
+        await api.kick(user.userId);
+        store.removeMember(group.id, user.userId);
+        results.push({ ...user, ok: true });
+      } catch (err) {
+        results.push({ ...entry, ok: false, error: err.message });
+      }
+    }
+    sendJson(ctx.res, 200, { results });
+  });
+
+  // ---- alerts ----
+  r.get('/api/alerts', requireAuth, async (ctx) => {
+    sendJson(
+      ctx.res,
+      200,
+      store.listAlerts({
+        groupId: ctx.query.get('groupId') || undefined,
+        limit: ctx.query.get('limit') ?? 100,
+        severity: ctx.query.get('severity') || undefined,
+        acknowledged: ctx.query.get('acknowledged') ?? undefined,
+      }),
+    );
+  });
+
+  r.post('/api/alerts/:id/ack', requireAuth, csrfGuard, async (ctx) => {
+    store.acknowledgeAlert(Number(ctx.params.id));
+    sendJson(ctx.res, 200, { ok: true });
+  });
+
+  r.post('/api/alerts/ack-all', requireAuth, csrfGuard, async (ctx) => {
+    const body = await readJsonBody(ctx.req);
+    store.acknowledgeAllAlerts(body.groupId);
+    sendJson(ctx.res, 200, { ok: true });
+  });
+
+  // ---- settings / tokens ----
+  r.get('/api/settings', requireAuth, async (ctx) => {
+    sendJson(ctx.res, 200, {
+      apiToken: ensureApiToken(store),
+      pollIntervalSeconds: Math.round(monitor.pollIntervalMs / 1000),
+      defaults: DEFAULT_POLICY,
+    });
+  });
+
+  r.post('/api/settings/test-webhook', requireAuth, csrfGuard, async (ctx) => {
+    const body = await readJsonBody(ctx.req);
+    const group = freshGroup(body.groupId);
+    const result = await maybeNotify({
+      group: { ...group, webhookUrl: body.webhookUrl ?? group.webhookUrl, policy: { notifyWebhook: true } },
+      alert: { severity: 'info', title: 'Revert Bot test notification', detail: 'If you can read this, the webhook works.' },
+      logger,
+    });
+    sendJson(ctx.res, result.ok ? 200 : 422, result);
+  });
+
+  r.post('/api/settings/poll-interval', requireAuth, csrfGuard, async (ctx) => {
+    const body = await readJsonBody(ctx.req);
+    const seconds = Number(body.seconds);
+    if (!Number.isFinite(seconds) || seconds < 10) throw new HttpError(400, 'Interval must be at least 10 seconds');
+    monitor.start(seconds);
+    sendJson(ctx.res, 200, { ok: true, intervalSeconds: Math.round(monitor.pollIntervalMs / 1000) });
+  });
+
+  // ---- public bot API (bearer token) ----
+  const botAuth = async (ctx, next) => {
+    const header = ctx.req.headers.authorization ?? '';
+    const token = header.startsWith('Bearer ') ? header.slice(7) : ctx.req.headers['x-api-token'];
+    if (!apiTokenMatches(store, token)) throw new HttpError(401, 'Invalid API token');
+    return next();
+  };
+
+  r.get('/api/bot/groups', botAuth, async (ctx) => {
+    sendJson(ctx.res, 200, store.listGroups().map((g) => ({ id: g.id, name: g.name, mode: g.policy.mode })));
+  });
+
+  r.post('/api/bot/rank', botAuth, async (ctx) => {
+    const body = await readJsonBody(ctx.req);
+    const group = freshGroup(body.groupId);
+    const role = resolveRole(group, body);
+    if (!role) throw new HttpError(400, 'Unknown role');
+    const user = await resolveUser({ userId: body.userId, username: body.username });
+    if (!user) throw new HttpError(404, 'User not found');
+    const api = new GroupApi(group);
+    const membership = await api.findMembership(user.userId).catch(() => null);
+    await api.setRank(user.userId, role, { membership });
+    store.upsertMembers(group.id, [{ userId: user.userId, username: user.username, roleId: role.id, roleName: role.name, rank: role.rank }]);
+    sendJson(ctx.res, 200, { ok: true, user, role: role.name });
+  });
+
+  return r;
+}
+
+function readFilters(ctx) {
+  const filters = {};
+  if (ctx.query.get('actionType')) filters.actionType = ctx.query.get('actionType');
+  if (ctx.query.get('actorId')) filters.actorId = ctx.query.get('actorId');
+  if (ctx.query.get('targetId')) filters.targetId = ctx.query.get('targetId');
+  if (ctx.query.get('flagged') !== null) filters.flagged = ctx.query.get('flagged');
+  if (ctx.query.get('days')) filters.since = new Date(Date.now() - Number(ctx.query.get('days')) * 86_400_000).toISOString();
+  if (ctx.query.get('search')) filters.search = ctx.query.get('search');
+  return filters;
+}
+
+function resolveRole(group, body) {
+  const roles = group.roles ?? [];
+  if (body.roleId !== undefined && body.roleId !== null) {
+    return roles.find((role) => Number(role.id) === Number(body.roleId)) ?? null;
+  }
+  if (body.rank !== undefined && body.rank !== null) {
+    return roles.find((role) => Number(role.rank) === Number(body.rank)) ?? null;
+  }
+  if (body.role) {
+    return roles.find((role) => role.name.toLowerCase() === String(body.role).toLowerCase()) ?? null;
+  }
+  return null;
+}
+
+/**
+ * Accepts either a bare id/username or an object. Returns null for junk so the
+ * caller can report per-entry errors instead of failing the whole batch.
+ */
+function normalizeUserInput(raw) {
+  if (raw === null || raw === undefined || raw === '') return null;
+  if (typeof raw === 'number') return Number.isInteger(raw) && raw > 0 ? { userId: raw } : null;
+  if (typeof raw === 'string') {
+    const trimmed = raw.trim();
+    if (!trimmed) return null;
+    if (/^\d+$/.test(trimmed)) return { userId: Number(trimmed) };
+    if (/^[A-Za-z0-9_]{3,20}$/.test(trimmed)) return { username: trimmed };
+    return null;
+  }
+  if (typeof raw === 'object') {
+    const id = Number(raw.userId ?? raw.id);
+    if (Number.isInteger(id) && id > 0) return { userId: id };
+    if (raw.username && typeof raw.username === 'string') return { username: raw.username.trim() };
+  }
+  return null;
+}
+
+function sanitizePolicy(input) {
+  const policy = {};
+  const numeric = ['windowMinutes', 'massRankThreshold', 'massKickThreshold', 'massJoinThreshold', 'rankJumpThreshold', 'protectedRank'];
+  for (const key of numeric) {
+    if (input[key] !== undefined && Number.isFinite(Number(input[key]))) policy[key] = Number(input[key]);
+  }
+  if (input.mode !== undefined) {
+    if (!['off', 'alert', 'revert'].includes(input.mode)) throw new HttpError(400, 'mode must be off, alert or revert');
+    policy.mode = input.mode;
+  }
+  for (const key of ['autoRevertRanks', 'autoRevertKicks', 'rejoinKicked', 'notifyWebhook', 'dryRun']) {
+    if (input[key] !== undefined) policy[key] = Boolean(input[key]);
+  }
+  for (const key of ['trustedActorIds', 'watchTargetIds']) {
+    if (input[key] !== undefined) {
+      policy[key] = (Array.isArray(input[key]) ? input[key] : String(input[key]).split(/[,\s]+/))
+        .map((v) => Number(v))
+        .filter((v) => Number.isInteger(v) && v > 0);
+    }
+  }
+  return policy;
+}

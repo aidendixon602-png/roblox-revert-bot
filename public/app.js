@@ -1,0 +1,1156 @@
+// Revert Bot dashboard. Vanilla ES modules, no build step.
+const $ = (sel, root = document) => root.querySelector(sel);
+const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+
+const state = {
+  user: null,
+  groupId: null,
+  groups: [],
+  page: 'overview',
+  policy: null,
+  roles: [],
+};
+
+// ---------------------------------------------------------------------------
+// API helpers
+// ---------------------------------------------------------------------------
+async function api(path, { method = 'GET', body } = {}) {
+  const res = await fetch(path, {
+    method,
+    credentials: 'same-origin',
+    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    body: body ? JSON.stringify(body) : undefined,
+  });
+  const text = await res.text();
+  let data = null;
+  try {
+    data = text ? JSON.parse(text) : null;
+  } catch {
+    data = text;
+  }
+  if (!res.ok) {
+    const message = data?.error ?? `Request failed (${res.status})`;
+    const err = new Error(message);
+    err.status = res.status;
+    err.data = data;
+    throw err;
+  }
+  return data;
+}
+
+function toast(message, kind = 'info', ms = 3800) {
+  const host = $('#toast-host');
+  const el = document.createElement('div');
+  el.className = `toast ${kind}`;
+  el.textContent = message;
+  host.appendChild(el);
+  setTimeout(() => el.remove(), ms);
+}
+
+const esc = (s) =>
+  String(s ?? '')
+    .replaceAll('&', '&amp;')
+    .replaceAll('<', '&lt;')
+    .replaceAll('>', '&gt;')
+    .replaceAll('"', '&quot;');
+
+function timeAgo(iso) {
+  if (!iso) return '—';
+  const diff = Date.now() - new Date(iso).getTime();
+  if (Number.isNaN(diff)) return '—';
+  const s = Math.round(diff / 1000);
+  if (s < 60) return `${s}s ago`;
+  const m = Math.round(s / 60);
+  if (m < 60) return `${m}m ago`;
+  const h = Math.round(m / 60);
+  if (h < 24) return `${h}h ago`;
+  return `${Math.round(h / 24)}d ago`;
+}
+
+const fmtDateTime = (iso) => (iso ? new Date(iso).toLocaleString() : '—');
+
+// ---------------------------------------------------------------------------
+// Modal
+// ---------------------------------------------------------------------------
+function openModal({ title, bodyHtml, footerHtml = '', onMount }) {
+  $('#modal-title').textContent = title;
+  $('#modal-body').innerHTML = bodyHtml;
+  $('#modal-foot').innerHTML = footerHtml;
+  $('#modal-root').classList.remove('hidden');
+  onMount?.($('#modal-body'), $('#modal-foot'));
+}
+
+function closeModal() {
+  $('#modal-root').classList.add('hidden');
+}
+
+$$('[data-close-modal]').forEach((el) => el.addEventListener('click', closeModal));
+document.addEventListener('keydown', (e) => {
+  if (e.key === 'Escape') closeModal();
+});
+
+// ---------------------------------------------------------------------------
+// Auth
+// ---------------------------------------------------------------------------
+async function boot() {
+  const me = await api('/api/me').catch(() => ({ authenticated: false }));
+  if (!me.authenticated) {
+    showLogin();
+    return;
+  }
+  state.user = me.user;
+  $('#login-view').classList.add('hidden');
+  $('#app-view').classList.remove('hidden');
+  await loadGroups();
+  await refreshBadge();
+  route();
+}
+
+function showLogin() {
+  $('#app-view').classList.add('hidden');
+  $('#login-view').classList.remove('hidden');
+  const saved = localStorage.getItem('rb:lastUser');
+  if (saved) $('#login-user').value = saved;
+  $('#login-pass').focus();
+}
+
+$('#login-form').addEventListener('submit', async (e) => {
+  e.preventDefault();
+  const username = $('#login-user').value.trim();
+  const password = $('#login-pass').value;
+  const errEl = $('#login-error');
+  errEl.classList.add('hidden');
+  try {
+    await api('/api/login', { method: 'POST', body: { username, password } });
+    localStorage.setItem('rb:lastUser', username);
+    $('#login-pass').value = '';
+    await boot();
+  } catch (err) {
+    errEl.textContent = err.message;
+    errEl.classList.remove('hidden');
+  }
+});
+
+$('#logout-btn').addEventListener('click', async () => {
+  await api('/api/logout', { method: 'POST' }).catch(() => {});
+  location.reload();
+});
+
+// ---------------------------------------------------------------------------
+// Groups
+// ---------------------------------------------------------------------------
+async function loadGroups() {
+  state.groups = await api('/api/groups').catch(() => []);
+  const select = $('#group-select');
+  select.innerHTML = state.groups.length
+    ? state.groups
+        .map((g) => `<option value="${g.id}">${esc(g.name ?? `Group ${g.id}`)}${g.enabled ? '' : ' (paused)'}</option>`)
+        .join('')
+    : '<option value="">No groups yet</option>';
+  const stored = Number(localStorage.getItem('rb:groupId'));
+  if (stored && state.groups.some((g) => g.id === stored)) state.groupId = stored;
+  else state.groupId = state.groups[0]?.id ?? null;
+  if (state.groupId) select.value = String(state.groupId);
+  select.onchange = () => {
+    state.groupId = Number(select.value) || null;
+    localStorage.setItem('rb:groupId', String(state.groupId));
+    route();
+  };
+}
+
+$('#add-group-btn').addEventListener('click', () => openAddGroup());
+
+function openAddGroup() {
+  openModal({
+    title: 'Add a Roblox group',
+    bodyHtml: `
+      <div class="field">
+        <label>Group ID</label>
+        <input id="ag-id" type="number" placeholder="e.g. 1234567" />
+        <span class="hint">Found in the group's URL: roblox.com/groups/<b>1234567</b>/...</span>
+      </div>
+      <div class="field">
+        <label>Open Cloud API key <span class="muted">(recommended)</span></label>
+        <input id="ag-key" type="password" placeholder="optional but needed for writes + audit log" />
+        <span class="hint">Create at create.roblox.com → Credentials. Scopes: group:read, group:write. The key must be created by a user who can manage the ranks you want to change.</span>
+      </div>
+      <div class="field">
+        <label>.ROBLOSECURITY cookie <span class="muted">(optional)</span></label>
+        <input id="ag-cookie" type="password" placeholder="only needed for kicking members" />
+        <span class="hint">Roblox has no Open Cloud kick endpoint. Store a bot account's cookie here only if you need kicks/rejoins. It is encrypted at rest and never sent to the browser.</span>
+      </div>
+      <div class="field">
+        <label>Discord/Slack webhook <span class="muted">(optional)</span></label>
+        <input id="ag-webhook" type="url" placeholder="https://discord.com/api/webhooks/..." />
+      </div>
+    `,
+    footerHtml: `<button class="btn" data-close-modal>Cancel</button><button class="btn btn-primary" id="ag-save">Add group</button>`,
+    onMount: () => {
+      $$('[data-close-modal]', $('#modal-root')).forEach((el) => el.addEventListener('click', closeModal));
+      $('#ag-save').addEventListener('click', async () => {
+        const payload = {
+          groupId: Number($('#ag-id').value),
+          apiKey: $('#ag-key').value.trim() || undefined,
+          cookie: $('#ag-cookie').value.trim() || undefined,
+          webhookUrl: $('#ag-webhook').value.trim() || undefined,
+        };
+        if (!payload.groupId) return toast('Enter a group id', 'error');
+        try {
+          const group = await api('/api/groups', { method: 'POST', body: payload });
+          toast(`Added ${group.name ?? 'group'}`, 'success');
+          closeModal();
+          await loadGroups();
+          state.groupId = group.id;
+          $('#group-select').value = String(group.id);
+          localStorage.setItem('rb:groupId', String(group.id));
+          route();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Routing
+// ---------------------------------------------------------------------------
+const ROUTES = {
+  overview: { title: 'Overview', sub: 'Health, activity and recent alerts', render: renderOverview },
+  audit: { title: 'Audit log', sub: 'Every group action, revertible in one click', render: renderAudit },
+  members: { title: 'Members', sub: 'Search, filter and act on group members', render: renderMembers },
+  ranking: { title: 'Ranking', sub: 'Bulk rank and kick tools', render: renderRanking },
+  alerts: { title: 'Alerts', sub: 'Raid and abuse detections', render: renderAlerts },
+  protection: { title: 'Protection', sub: 'Detection thresholds and automation', render: renderProtection },
+  settings: { title: 'Settings', sub: 'Credentials, API token and maintenance', render: renderSettings },
+};
+
+function route() {
+  const page = (location.hash.replace(/^#\//, '') || 'overview').split('?')[0];
+  state.page = ROUTES[page] ? page : 'overview';
+  $$('.nav a').forEach((a) => a.classList.toggle('active', a.dataset.nav === state.page));
+  const def = ROUTES[state.page];
+  $('#page-title').textContent = def.title;
+  $('#page-sub').textContent = def.sub;
+  def.render().catch((err) => {
+    $('#view').innerHTML = `<div class="danger-box">${esc(err.message)}</div>`;
+  });
+}
+
+window.addEventListener('hashchange', route);
+$('#refresh-btn').addEventListener('click', () => route());
+
+$('#panic-btn').addEventListener('click', async () => {
+  if (!state.groupId) return toast('Add a group first', 'error');
+  openModal({
+    title: '⚠ Panic revert',
+    bodyHtml: `
+      <div class="danger-box">This reverts <b>every</b> rank change and kick in the window below, unless the actor is trusted. Use it during an active raid.</div>
+      <div class="field">
+        <label>Revert actions from the last</label>
+        <select id="panic-window">
+          <option value="5m">5 minutes</option>
+          <option value="15m" selected>15 minutes</option>
+          <option value="1h">1 hour</option>
+          <option value="6h">6 hours</option>
+          <option value="24h">24 hours</option>
+        </select>
+      </div>
+    `,
+    footerHtml: `<button class="btn" data-close-modal>Cancel</button><button class="btn btn-danger" id="panic-go">Run panic revert</button>`,
+    onMount: (body, foot) => {
+      $$('[data-close-modal]', $('#modal-root')).forEach((el) => el.addEventListener('click', closeModal));
+      $('#panic-go').addEventListener('click', async () => {
+        const window = $('#panic-window').value;
+        try {
+          const result = await api(`/api/groups/${state.groupId}/panic`, { method: 'POST', body: { window } });
+          toast(`Reverted ${result.reverted}/${result.results.length} action(s)`, 'success', 6000);
+          closeModal();
+          route();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    },
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Overview
+// ---------------------------------------------------------------------------
+async function renderOverview() {
+  const view = $('#view');
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading…</div>';
+  const data = await api('/api/overview');
+  const status = await api('/api/health').catch(() => ({}));
+
+  // The overview payload carries the live per-group stats; state.groups is the
+  // configuration list used by the picker.
+  const groupSelect = data.groups.find((g) => g.id === state.groupId) ?? state.groups.find((g) => g.id === state.groupId);
+  const critical = data.recentAlerts.filter((a) => a.severity === 'critical' && !a.acknowledged).length;
+
+  view.innerHTML = `
+    ${
+      status.demo
+        ? `<div class="warn-box" style="margin-bottom:16px">Demo mode is on (DEMO=1). Data is simulated — remove DEMO from your environment to go live.</div>`
+        : ''
+    }
+    ${
+      !state.groups.length
+        ? `<div class="card"><h3>No groups configured</h3><p class="muted">Add a group with a Roblox Open Cloud API key to start monitoring the audit log.</p><button class="btn btn-primary" id="empty-add">Add group</button></div>`
+        : ''
+    }
+    <div class="grid grid-4">
+      ${statCard('Groups monitored', data.groups.length, `${data.groups.filter((g) => g.enabled).length} active`)}
+      ${statCard('Open alerts', data.recentAlerts.filter((a) => !a.acknowledged).length, `${critical} critical`, critical ? 'bad' : '')}
+      ${statCard('Actions (24h)', data.groups.reduce((acc, g) => acc + g.actions24h, 0), 'across all groups')}
+      ${statCard('Reverts', data.recentReverts.length, 'recently recorded')}
+    </div>
+
+    ${
+      groupSelect
+        ? `<div class="grid grid-2" style="margin-top:16px">
+      <div class="card">
+        <div class="row-between"><h3>${esc(groupSelect.name ?? `Group ${groupSelect.id}`)}</h3><span class="chip ${groupSelect.enabled ? 'good' : ''}">${groupSelect.enabled ? 'monitoring' : 'paused'}</span></div>
+        <div class="grid grid-2" style="margin-top:12px;gap:10px">
+          <div class="stat"><span class="label">Members cached</span><span class="value" style="font-size:20px">${groupSelect.memberCount}</span></div>
+          <div class="stat"><span class="label">Actions 24h</span><span class="value" style="font-size:20px">${groupSelect.actions24h}</span></div>
+          <div class="stat"><span class="label">Mode</span><span><span class="chip ${groupSelect.mode === 'revert' ? 'good' : groupSelect.mode === 'alert' ? 'info' : ''}">${groupSelect.mode}</span></span></div>
+          <div class="stat"><span class="label">Last poll</span><span>${timeAgo(groupSelect.lastPolledAt)}</span></div>
+        </div>
+        ${groupSelect.lastError ? `<div class="danger-box" style="margin-top:12px">${esc(groupSelect.lastError)}</div>` : ''}
+        <div class="row" style="margin-top:14px">
+          <a class="btn btn-sm" href="#/audit">Open audit log</a>
+          <a class="btn btn-sm" href="#/protection">Tune protection</a>
+        </div>
+      </div>
+      <div class="card">
+        <h3>Monitor</h3>
+        <p class="muted small">Polling every ${data.monitor.intervalSeconds}s · last run ${timeAgo(data.monitor.lastRun)} · ${data.monitor.alertsSinceStart} alert(s) this session</p>
+        <div class="section-title" style="margin-top:16px">Recent reverts</div>
+        ${
+          data.recentReverts.length
+            ? `<div class="stack" style="gap:8px">${data.recentReverts
+                .slice(0, 5)
+                .map(
+                  (r) => `<div class="row-between small">
+                    <span><span class="chip ${r.status === 'success' ? 'good' : r.status === 'failed' ? 'bad' : 'warning'}">${esc(r.status)}</span> ${esc(r.target_name ?? r.target_user_id ?? '')}</span>
+                    <span class="muted">${timeAgo(r.created_at)}</span>
+                  </div>`,
+                )
+                .join('')}</div>`
+            : '<p class="muted small">Nothing reverted yet.</p>'
+        }
+      </div>
+    </div>`
+        : ''
+    }
+
+    <div class="card" style="margin-top:16px">
+      <div class="row-between"><h3>Latest alerts</h3><a class="btn btn-sm btn-ghost" href="#/alerts">View all</a></div>
+      <div class="stack" style="margin-top:12px;gap:8px">
+        ${
+          data.recentAlerts.length
+            ? data.recentAlerts
+                .slice(0, 6)
+                .map(
+                  (a) => `<div class="alert-item ${esc(a.severity)} ${a.acknowledged ? 'ack' : ''}">
+                    <div class="bar"></div>
+                    <div><h4>${esc(a.title)}</h4><p>${esc(a.detail ?? '')}</p></div>
+                    <div class="when">${timeAgo(a.created_at)}</div>
+                  </div>`,
+                )
+                .join('')
+            : '<div class="empty">No alerts. Quiet is good.</div>'
+        }
+      </div>
+    </div>
+  `;
+
+  const emptyAdd = $('#empty-add');
+  if (emptyAdd) emptyAdd.addEventListener('click', openAddGroup);
+  updateMonitorStatus(data, status);
+  updateAlertBadge(data.recentAlerts.filter((a) => !a.acknowledged).length);
+}
+
+function statCard(label, value, sub, kind = '') {
+  return `<div class="card stat">
+    <span class="label">${esc(label)}</span>
+    <span class="value ${kind === 'bad' ? 'value-bad' : ''}">${esc(value)}</span>
+    <span class="sub">${esc(sub)}</span>
+  </div>`;
+}
+
+function updateMonitorStatus(data, health) {
+  const el = $('#monitor-status');
+  const last = data.monitor.lastRun;
+  const age = last ? (Date.now() - new Date(last).getTime()) / 1000 : Infinity;
+  const interval = data.monitor.intervalSeconds ?? 20;
+  const cls = age < interval * 3 ? 'ok' : age < interval * 10 ? 'warn' : 'err';
+  el.innerHTML = `<span class="dot ${cls}"></span> <span>${last ? `polled ${timeAgo(last)}` : 'waiting for first poll'}</span>`;
+}
+
+function updateAlertBadge(count) {
+  const badge = $('#alert-badge');
+  if (!count) return badge.classList.add('hidden');
+  badge.textContent = count > 99 ? '99+' : String(count);
+  badge.classList.remove('hidden');
+}
+
+// ---------------------------------------------------------------------------
+// Audit log
+// ---------------------------------------------------------------------------
+const ACTION_TYPES = [
+  'ChangeRank',
+  'RemoveMember',
+  'BanMember',
+  'AcceptJoinRequest',
+  'DeclineJoinRequest',
+  'JoinGroup',
+  'LeaveGroup',
+  'UpdateRolesetRank',
+  'UpdateRolesetData',
+];
+
+async function renderAudit() {
+  if (!state.groupId) return needGroup();
+  const view = $('#view');
+  const params = new URLSearchParams(location.hash.split('?')[1] ?? '');
+  const filters = {
+    actionType: params.get('actionType') ?? '',
+    search: params.get('search') ?? '',
+    flagged: params.get('flagged') ?? '',
+    days: params.get('days') ?? '',
+    offset: Number(params.get('offset') ?? 0),
+  };
+
+  view.innerHTML = `
+    <div class="filters">
+      <input id="f-search" type="text" placeholder="Search actor, target, description" value="${esc(filters.search)}" />
+      <select id="f-type">
+        <option value="">All actions</option>
+        ${ACTION_TYPES.map((t) => `<option value="${t}" ${filters.actionType === t ? 'selected' : ''}>${t}</option>`).join('')}
+      </select>
+      <select id="f-days">
+        <option value="">All time</option>
+        ${[1, 7, 30]
+          .map((d) => `<option value="${d}" ${String(filters.days) === String(d) ? 'selected' : ''}>Last ${d}d</option>`)
+          .join('')}
+      </select>
+      <label class="switch"><input type="checkbox" id="f-flagged" ${filters.flagged === '1' ? 'checked' : ''} /><span class="track"></span> Flagged only</label>
+      <span class="spacer"></span>
+      <button class="btn btn-sm" id="a-pull">↻ Pull now</button>
+      <a class="btn btn-sm" id="a-export" href="/api/groups/${state.groupId}/audit/export">⤓ CSV</a>
+    </div>
+    <div id="audit-table"><div class="loading"><span class="spinner"></span> Loading…</div></div>
+  `;
+
+  const apply = () => {
+    const next = new URLSearchParams();
+    if ($('#f-search').value.trim()) next.set('search', $('#f-search').value.trim());
+    if ($('#f-type').value) next.set('actionType', $('#f-type').value);
+    if ($('#f-days').value) next.set('days', $('#f-days').value);
+    if ($('#f-flagged').checked) next.set('flagged', '1');
+    location.hash = `#/audit${next.toString() ? `?${next}` : ''}`;
+  };
+
+  let debounce;
+  $('#f-search').addEventListener('input', () => {
+    clearTimeout(debounce);
+    debounce = setTimeout(apply, 350);
+  });
+  ['#f-type', '#f-days', '#f-flagged'].forEach((sel) => $(sel).addEventListener('change', apply));
+
+  $('#a-pull').addEventListener('click', async (e) => {
+    e.target.disabled = true;
+    e.target.textContent = 'Pulling…';
+    try {
+      const res = await api(`/api/groups/${state.groupId}/audit/pull`, { method: 'POST' });
+      toast(`Pulled audit log — ${res.total} total actions`, 'success');
+      renderAudit();
+    } catch (err) {
+      toast(err.message, 'error');
+      e.target.disabled = false;
+      e.target.textContent = '↻ Pull now';
+    }
+  });
+
+  const limit = 50;
+  const qs = new URLSearchParams({ limit, offset: filters.offset });
+  if (filters.actionType) qs.set('actionType', filters.actionType);
+  if (filters.search) qs.set('search', filters.search);
+  if (filters.flagged === '1') qs.set('flagged', '1');
+  if (filters.days) qs.set('days', filters.days);
+
+  const { actions, total } = await api(`/api/groups/${state.groupId}/audit?${qs}`);
+  $('#a-export').href = `/api/groups/${state.groupId}/audit/export?${qs}`;
+
+  const host = $('#audit-table');
+  if (!actions.length) {
+    host.innerHTML = '<div class="table-wrap"><div class="empty">No audited actions yet. Hit “Pull now” to fetch the live Roblox audit log.</div></div>';
+    return;
+  }
+
+  host.innerHTML = `
+    <div class="table-wrap">
+      <table>
+        <thead><tr>
+          <th style="width:110px">When</th><th>Action</th><th>Actor</th><th>Target</th><th>Detail</th><th style="width:100px">Status</th><th style="width:90px"></th>
+        </tr></thead>
+        <tbody>
+          ${actions
+            .map(
+              (a) => `
+            <tr>
+              <td class="mono" title="${esc(fmtDateTime(a.created_at))}">${timeAgo(a.created_at)}</td>
+              <td><span class="chip">${esc(a.action_type)}</span>${a.flagged ? ` <span class="chip critical" title="${esc(a.flag_reason ?? '')}">flagged</span>` : ''}</td>
+              <td><div class="who"><span>${esc(a.actor_name ?? a.actor_id ?? '—')}</span></div></td>
+              <td><div class="who"><span>${esc(a.target_name ?? a.target_id ?? '—')}</span></div></td>
+              <td class="small muted">${esc(a.description ?? '')}</td>
+              <td>${
+                a.revert_status
+                  ? `<span class="chip ${a.revert_status === 'reverted' || a.revert_status === 'success' ? 'good' : a.revert_status === 'failed' ? 'bad' : 'warning'}">${esc(a.revert_status)}</span>`
+                  : '<span class="muted small">—</span>'
+              }</td>
+              <td>${
+                ['ChangeRank', 'RemoveMember', 'BanMember', 'JoinGroup', 'AcceptJoinRequest'].includes(a.action_type) && !a.revert_status
+                  ? `<button class="btn btn-sm" data-revert="${a.id}">Revert</button>`
+                  : ''
+              }</td>
+            </tr>
+          `,
+            )
+            .join('')}
+        </tbody>
+      </table>
+    </div>
+    <div class="row-between" style="margin-top:12px">
+      <span class="muted small">${total} action(s) · showing ${filters.offset + 1}–${Math.min(filters.offset + limit, total)}</span>
+      <div class="row">
+        <button class="btn btn-sm" id="prev-page" ${filters.offset <= 0 ? 'disabled' : ''}>← Newer</button>
+        <button class="btn btn-sm" id="next-page" ${filters.offset + limit >= total ? 'disabled' : ''}>Older →</button>
+      </div>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <div class="row-between">
+        <div><h3>Bulk revert an actor</h3><p class="muted small">Undo everything one account did in a time window — the usual raid response.</p></div>
+        <div class="row">
+          <input id="burst-actor" type="number" placeholder="actor user id" style="width:150px" />
+          <select id="burst-window" style="width:auto"><option value="15m">15m</option><option value="1h" selected>1h</option><option value="6h">6h</option><option value="24h">24h</option></select>
+          <button class="btn btn-sm btn-danger" id="burst-go">Revert burst</button>
+        </div>
+      </div>
+    </div>
+  `;
+
+  const navigate = (offset) => {
+    const next = new URLSearchParams(location.hash.split('?')[1] ?? '');
+    next.set('offset', String(Math.max(0, offset)));
+    location.hash = `#/audit?${next}`;
+  };
+  $('#prev-page').addEventListener('click', () => navigate(filters.offset - limit));
+  $('#next-page').addEventListener('click', () => navigate(filters.offset + limit));
+
+  $$('[data-revert]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      btn.disabled = true;
+      btn.textContent = '…';
+      try {
+        const result = await api(`/api/groups/${state.groupId}/audit/${btn.dataset.revert}/revert`, { method: 'POST', body: {} });
+        toast(result.message, 'success');
+        renderAudit();
+      } catch (err) {
+        toast(err.message, 'error');
+        btn.disabled = false;
+        btn.textContent = 'Revert';
+      }
+    }),
+  );
+
+  $('#burst-go').addEventListener('click', async () => {
+    const actorId = Number($('#burst-actor').value);
+    if (!actorId) return toast('Enter the actor user id', 'error');
+    try {
+      const res = await api(`/api/groups/${state.groupId}/revert-actor`, {
+        method: 'POST',
+        body: { actorId, window: $('#burst-window').value },
+      });
+      toast(`Reverted ${res.reverted}/${res.results.length} action(s)`, 'success');
+      renderAudit();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Members
+// ---------------------------------------------------------------------------
+async function renderMembers() {
+  if (!state.groupId) return needGroup();
+  const view = $('#view');
+  view.innerHTML = `
+    <div class="filters">
+      <input id="m-search" type="text" placeholder="Search username or id" />
+      <select id="m-rank"><option value="">All ranks</option></select>
+      <span class="spacer"></span>
+      <button class="btn btn-sm" id="m-sync">↻ Sync from Roblox</button>
+    </div>
+    <div id="members-table"><div class="loading"><span class="spinner"></span> Loading…</div></div>
+  `;
+
+  const group = await api(`/api/groups/${state.groupId}`);
+  state.roles = group.roleList ?? [];
+  $('#m-rank').innerHTML = `<option value="">All ranks</option>${state.roles
+    .map((r) => `<option value="${r.rank}">${esc(r.name)} (${r.rank})</option>`)
+    .join('')}`;
+
+  const load = async () => {
+    const qs = new URLSearchParams({ limit: 100 });
+    if ($('#m-search').value.trim()) qs.set('search', $('#m-search').value.trim());
+    if ($('#m-rank').value) qs.set('rank', $('#m-rank').value);
+    const { members, total } = await api(`/api/groups/${state.groupId}/members?${qs}`);
+    const host = $('#members-table');
+    if (!members.length) {
+      host.innerHTML = `<div class="table-wrap"><div class="empty">No cached members. Run “Sync from Roblox” to populate the directory.</div></div>`;
+      return;
+    }
+    host.innerHTML = `
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Member</th><th>User ID</th><th>Rank</th><th>Last synced</th><th style="width:150px"></th></tr></thead>
+          <tbody>
+            ${members
+              .map(
+                (m) => `<tr>
+                  <td><div class="who">${m.thumb ? `<img class="avatar" src="${esc(m.thumb)}" alt="" loading="lazy" />` : '<span class="avatar"></span>'}<span>${esc(m.username ?? m.displayName ?? m.userId)}</span></div></td>
+                  <td class="mono">${m.userId}</td>
+                  <td>${esc(m.roleName ?? '—')} <span class="tag-rank">${m.rank ?? ''}</span></td>
+                  <td class="small muted">${timeAgo(m.lastSyncedAt)}</td>
+                  <td>
+                    <button class="btn btn-sm" data-rank-user="${m.userId}" data-name="${esc(m.username ?? '')}">Rank</button>
+                    <button class="btn btn-sm btn-danger" data-kick-user="${m.userId}" data-name="${esc(m.username ?? '')}">Kick</button>
+                  </td>
+                </tr>`,
+              )
+              .join('')}
+          </tbody>
+        </table>
+      </div>
+      <p class="muted small" style="margin-top:10px">${total} cached member(s)${total > members.length ? ` · showing first ${members.length}` : ''}</p>
+    `;
+
+    $$('[data-rank-user]', host).forEach((btn) =>
+      btn.addEventListener('click', () => openRankDialog([{ userId: Number(btn.dataset.rankUser) }], btn.dataset.name)),
+    );
+    $$('[data-kick-user]', host).forEach((btn) =>
+      btn.addEventListener('click', () => kickUser(Number(btn.dataset.kickUser), btn.dataset.name)),
+    );
+  };
+
+  let debounce;
+  $('#m-search').addEventListener('input', () => {
+    clearTimeout(debounce);
+    debounce = setTimeout(load, 300);
+  });
+  $('#m-rank').addEventListener('change', load);
+
+  $('#m-sync').addEventListener('click', async (e) => {
+    e.target.disabled = true;
+    e.target.textContent = 'Syncing…';
+    try {
+      const res = await api(`/api/groups/${state.groupId}/sync`, { method: 'POST', body: {} });
+      toast(`Synced ${res.members} member(s) and ${res.roles} role(s)`, 'success');
+      await load();
+    } catch (err) {
+      toast(err.message, 'error');
+    } finally {
+      e.target.disabled = false;
+      e.target.textContent = '↻ Sync from Roblox';
+    }
+  });
+
+  await load();
+}
+
+async function kickUser(userId, name) {
+  if (!confirm(`Kick ${name || userId} from the group?`)) return;
+  try {
+    const res = await api(`/api/groups/${state.groupId}/kick`, { method: 'POST', body: { users: [userId] } });
+    const result = res.results[0];
+    if (result.ok) toast(`Kicked ${name || userId}`, 'success');
+    else toast(result.error, 'error');
+    renderMembers();
+  } catch (err) {
+    toast(err.message, 'error');
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Ranking
+// ---------------------------------------------------------------------------
+async function renderRanking() {
+  if (!state.groupId) return needGroup();
+  const group = await api(`/api/groups/${state.groupId}`);
+  state.roles = (group.roleList ?? []).filter((r) => r.rank > 0);
+  const view = $('#view');
+  view.innerHTML = `
+    <div class="grid grid-2">
+      <div class="card">
+        <h3>Bulk rank</h3>
+        <p class="muted small">Paste usernames or user IDs (one per line, or comma separated).</p>
+        <div class="field" style="margin-top:12px">
+          <textarea id="bulk-users" rows="6" placeholder="Builderman&#10;1234567"></textarea>
+        </div>
+        <div class="field" style="margin-top:12px">
+          <label>Target rank</label>
+          <select id="bulk-role">${state.roles.map((r) => `<option value="${r.id}">${esc(r.name)} (${r.rank})</option>`).join('')}</select>
+        </div>
+        <button class="btn btn-primary btn-block" id="bulk-go" style="margin-top:14px">Rank members</button>
+        <div id="bulk-results" style="margin-top:14px"></div>
+      </div>
+      <div class="card">
+        <h3>Rank ladder</h3>
+        <p class="muted small">Cached from Roblox · protected ranks are never touched by automation.</p>
+        <div style="margin-top:12px;max-height:420px;overflow-y:auto">
+          ${state.roles
+            .map(
+              (r) => `<div class="role-bar">
+                <span style="width:34px" class="mono">${r.rank}</span>
+                <span style="flex:0 0 150px">${esc(r.name)}</span>
+                <span class="fill"><span style="width:${r.member_count ? Math.min(100, Math.round((r.member_count / Math.max(1, state.roles[0]?.member_count || 1)) * 100)) : 0}%"></span></span>
+                <span class="muted small">${r.member_count ?? '—'}</span>
+              </div>`,
+            )
+            .join('')}
+        </div>
+      </div>
+    </div>
+  `;
+
+  $('#bulk-go').addEventListener('click', async () => {
+    const raw = $('#bulk-users').value.split(/[\n,]+/).map((s) => s.trim()).filter(Boolean);
+    if (!raw.length) return toast('Add at least one user', 'error');
+    const users = raw.map((v) => (/^\d+$/.test(v) ? { userId: Number(v) } : { username: v }));
+    const roleId = Number($('#bulk-role').value);
+    try {
+      const res = await api(`/api/groups/${state.groupId}/rank`, { method: 'POST', body: { users, roleId } });
+      const ok = res.results.filter((r) => r.ok).length;
+      toast(`Ranked ${ok}/${res.results.length} to ${res.role.name}`, ok ? 'success' : 'error');
+      $('#bulk-results').innerHTML = `
+        <div class="table-wrap"><table><tbody>
+        ${res.results
+          .map(
+            (r) => `<tr><td>${esc(r.username ?? r.userId ?? r.username ?? '')}</td><td>${
+              r.ok ? `<span class="chip good">${esc(r.role)}</span>` : `<span class="chip bad">${esc(r.error)}</span>`
+            }</td></tr>`,
+          )
+          .join('')}
+        </tbody></table></div>`;
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+}
+
+function openRankDialog(users, label) {
+  if (!state.roles.length) return toast('Open the Ranking page once to load roles', 'error');
+  openModal({
+    title: `Rank ${label || 'user'}`,
+    bodyHtml: `
+      <div class="field">
+        <label>New rank</label>
+        <select id="rd-role">${state.roles
+          .filter((r) => r.rank > 0)
+          .map((r) => `<option value="${r.id}">${esc(r.name)} (${r.rank})</option>`)
+          .join('')}</select>
+      </div>
+    `,
+    footerHtml: `<button class="btn" data-close-modal>Cancel</button><button class="btn btn-primary" id="rd-go">Apply</button>`,
+    onMount: () => {
+      $$('[data-close-modal]', $('#modal-root')).forEach((el) => el.addEventListener('click', closeModal));
+      $('#rd-go').addEventListener('click', async () => {
+        try {
+          const res = await api(`/api/groups/${state.groupId}/rank`, {
+            method: 'POST',
+            body: { users, roleId: Number($('#rd-role').value) },
+          });
+          const result = res.results[0];
+          if (result.ok) toast(`Ranked to ${res.role.name}`, 'success');
+          else toast(result.error, 'error');
+          closeModal();
+          if (state.page === 'members') renderMembers();
+        } catch (err) {
+          toast(err.message, 'error');
+        }
+      });
+    },
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Alerts
+// ---------------------------------------------------------------------------
+async function renderAlerts() {
+  const view = $('#view');
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading…</div>';
+  const qs = new URLSearchParams({ limit: 100 });
+  if (state.groupId) qs.set('groupId', state.groupId);
+  const alerts = await api(`/api/alerts?${qs}`);
+  const open = alerts.filter((a) => !a.acknowledged);
+
+  view.innerHTML = `
+    <div class="row-between" style="margin-bottom:14px">
+      <span class="muted small">${open.length} open · ${alerts.length} shown</span>
+      <button class="btn btn-sm" id="ack-all">Acknowledge all</button>
+    </div>
+    <div class="stack" style="gap:8px">
+      ${
+        alerts.length
+          ? alerts
+              .map(
+                (a) => `<div class="alert-item ${esc(a.severity)} ${a.acknowledged ? 'ack' : ''}">
+                  <div class="bar"></div>
+                  <div>
+                    <h4>${esc(a.title)}</h4>
+                    <p>${esc(a.detail ?? '')}</p>
+                    <p class="small" style="color:var(--text-faint);margin-top:6px">
+                      group ${a.group_id} · ${esc(a.kind)} · ${fmtDateTime(a.created_at)}
+                    </p>
+                  </div>
+                  <div class="when">
+                    ${
+                      a.acknowledged
+                        ? '<span class="chip">ack</span>'
+                        : `<button class="btn btn-sm" data-ack="${a.id}">Ack</button>`
+                    }
+                  </div>
+                </div>`,
+              )
+              .join('')
+          : '<div class="card"><div class="empty">No alerts recorded.</div></div>'
+      }
+    </div>
+  `;
+
+  $$('[data-ack]').forEach((btn) =>
+    btn.addEventListener('click', async () => {
+      await api(`/api/alerts/${btn.dataset.ack}/ack`, { method: 'POST', body: {} }).catch((e) => toast(e.message, 'error'));
+      renderAlerts();
+    }),
+  );
+  $('#ack-all').addEventListener('click', async () => {
+    await api('/api/alerts/ack-all', { method: 'POST', body: { groupId: state.groupId } }).catch((e) => toast(e.message, 'error'));
+    renderAlerts();
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Protection settings
+// ---------------------------------------------------------------------------
+async function renderProtection() {
+  if (!state.groupId) return needGroup();
+  const group = await api(`/api/groups/${state.groupId}`);
+  const p = group.policy;
+  state.policy = p;
+  const view = $('#view');
+
+  view.innerHTML = `
+    <form id="policy-form" class="stack" style="max-width:820px">
+      <div class="card">
+        <h3>Response mode</h3>
+        <p class="muted small">What the bot does when it detects abuse.</p>
+        <div class="row" style="margin-top:12px">
+          ${['off', 'alert', 'revert']
+            .map(
+              (m) => `<label class="switch" style="margin-right:18px">
+              <input type="radio" name="mode" value="${m}" ${p.mode === m ? 'checked' : ''} />
+              <span class="track"></span>
+              <span>${m === 'off' ? 'Off (monitor only)' : m === 'alert' ? 'Alert only' : 'Auto-revert'}</span>
+            </label>`,
+            )
+            .join('')}
+        </div>
+        <label class="switch" style="margin-top:14px"><input type="checkbox" name="dryRun" ${p.dryRun ? 'checked' : ''} /><span class="track"></span> Dry run (log what would happen, never write)</label>
+      </div>
+
+      <div class="card">
+        <h3>Detection thresholds</h3>
+        <div class="grid grid-2" style="margin-top:12px">
+          ${numField('windowMinutes', 'Detection window (minutes)', p.windowMinutes)}
+          ${numField('massRankThreshold', 'Mass-rank threshold', p.massRankThreshold)}
+          ${numField('massKickThreshold', 'Mass-kick threshold', p.massKickThreshold)}
+          ${numField('massJoinThreshold', 'Join-wave threshold', p.massJoinThreshold)}
+          ${numField('rankJumpThreshold', 'Rank jump threshold', p.rankJumpThreshold)}
+          ${numField('protectedRank', 'Protected rank ceiling (0-255)', p.protectedRank)}
+        </div>
+        <p class="muted small" style="margin-top:10px">Ranks at or above the ceiling are treated as high-risk and never assigned by automation.</p>
+      </div>
+
+      <div class="card">
+        <h3>Automation</h3>
+        <label class="switch" style="margin-top:8px"><input type="checkbox" name="autoRevertRanks" ${p.autoRevertRanks ? 'checked' : ''} /><span class="track"></span> Auto-revert dangerous rank changes</label>
+        <label class="switch" style="margin-top:10px"><input type="checkbox" name="autoRevertKicks" ${p.autoRevertKicks ? 'checked' : ''} /><span class="track"></span> Auto-restore kicked members</label>
+        <label class="switch" style="margin-top:10px"><input type="checkbox" name="rejoinKicked" ${p.rejoinKicked ? 'checked' : ''} /><span class="track"></span> Re-accept join requests for kicked members</label>
+        <label class="switch" style="margin-top:10px"><input type="checkbox" name="notifyWebhook" ${p.notifyWebhook ? 'checked' : ''} /><span class="track"></span> Send alerts to webhook</label>
+      </div>
+
+      <div class="card">
+        <h3>Trusted actors &amp; watch list</h3>
+        <div class="grid grid-2" style="margin-top:12px">
+          <div class="field">
+            <label>Trusted user IDs (comma separated)</label>
+            <input name="trustedActorIds" type="text" value="${esc((p.trustedActorIds ?? []).join(', '))}" />
+            <span class="hint">Their mass actions won't trip alarms (owner is always trusted).</span>
+          </div>
+          <div class="field">
+            <label>Watch list (never modified by automation)</label>
+            <input name="watchTargetIds" type="text" value="${esc((p.watchTargetIds ?? []).join(', '))}" />
+            <span class="hint">Co-owners, founders, anyone whose rank must never be touched.</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="row">
+        <button class="btn btn-primary" type="submit">Save protection settings</button>
+        <span id="policy-saved" class="muted small"></span>
+      </div>
+    </form>
+  `;
+
+  $('#policy-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = e.target;
+    const policy = {
+      mode: form.querySelector('input[name="mode"]:checked')?.value ?? p.mode,
+      dryRun: form.dryRun.checked,
+      autoRevertRanks: form.autoRevertRanks.checked,
+      autoRevertKicks: form.autoRevertKicks.checked,
+      rejoinKicked: form.rejoinKicked.checked,
+      notifyWebhook: form.notifyWebhook.checked,
+    };
+    for (const key of ['windowMinutes', 'massRankThreshold', 'massKickThreshold', 'massJoinThreshold', 'rankJumpThreshold', 'protectedRank']) {
+      policy[key] = Number(form[key].value);
+    }
+    policy.trustedActorIds = form.trustedActorIds.value.split(/[,\s]+/).map(Number).filter(Boolean);
+    policy.watchTargetIds = form.watchTargetIds.value.split(/[,\s]+/).map(Number).filter(Boolean);
+    try {
+      await api(`/api/groups/${state.groupId}`, { method: 'PATCH', body: { policy } });
+      toast('Protection settings saved', 'success');
+      $('#policy-saved').textContent = `Saved ${new Date().toLocaleTimeString()}`;
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+}
+
+function numField(name, label, value) {
+  return `<div class="field"><label>${esc(label)}</label><input name="${name}" type="number" min="0" value="${esc(value)}" /></div>`;
+}
+
+// ---------------------------------------------------------------------------
+// Settings
+// ---------------------------------------------------------------------------
+async function renderSettings() {
+  const view = $('#view');
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading…</div>';
+  const settings = await api('/api/settings');
+  const group = state.groupId ? await api(`/api/groups/${state.groupId}`) : null;
+
+  view.innerHTML = `
+    <div class="stack" style="max-width:820px">
+      ${
+        group
+          ? `<div class="card">
+        <h3>Credentials · ${esc(group.name ?? `Group ${group.id}`)}</h3>
+        <div class="grid grid-2" style="margin-top:12px">
+          <div class="field">
+            <label>Open Cloud API key ${group.hasApiKey ? '<span class="chip good">configured</span>' : '<span class="chip warning">missing</span>'}</label>
+            <input id="s-key" type="password" placeholder="${group.hasApiKey ? '•••••••• (leave blank to keep)' : 'paste API key'}" />
+            <span class="hint">Needed for audit log + ranking. Scopes: group:read, group:write.</span>
+          </div>
+          <div class="field">
+            <label>.ROBLOSECURITY ${group.hasCookie ? '<span class="chip good">configured</span>' : '<span class="chip">optional</span>'}</label>
+            <input id="s-cookie" type="password" placeholder="${group.hasCookie ? '•••••••• (leave blank to keep)' : 'only for kicks'}" />
+          </div>
+        </div>
+        <div class="grid grid-2" style="margin-top:12px">
+          <div class="field">
+            <label>Webhook URL</label>
+            <input id="s-webhook" type="url" value="${esc(group.webhookUrl ?? '')}" placeholder="https://discord.com/api/webhooks/..." />
+          </div>
+          <div class="field">
+            <label>Monitoring</label>
+            <label class="switch" style="margin-top:6px"><input type="checkbox" id="s-enabled" ${group.enabled ? 'checked' : ''} /><span class="track"></span> Enabled</label>
+          </div>
+        </div>
+        <div class="row" style="margin-top:14px">
+          <button class="btn btn-primary" id="s-save">Save</button>
+          <button class="btn" id="s-test">Test credentials</button>
+          <button class="btn" id="s-testhook">Test webhook</button>
+        </div>
+        <div id="s-results" style="margin-top:14px"></div>
+      </div>`
+          : ''
+      }
+
+      <div class="card">
+        <h3>Bot API token</h3>
+        <p class="muted small">Use this to rank members from a Discord bot or script. Send it as <code>Authorization: Bearer &lt;token&gt;</code>.</p>
+        <div class="row" style="margin-top:10px">
+          <input id="api-token" type="text" readonly value="${esc(settings.apiToken)}" class="mono" />
+          <button class="btn btn-sm" id="copy-token">Copy</button>
+        </div>
+        <pre class="mono small" style="background:var(--bg);border:1px solid var(--line);border-radius:8px;padding:12px;overflow-x:auto;margin-top:12px">curl -X POST ${location.origin}/api/bot/rank \\
+  -H "Authorization: Bearer $TOKEN" \\
+  -H "Content-Type: application/json" \\
+  -d '{"groupId": ${state.groupId ?? 0}, "username": "Builderman", "rank": 5}'</pre>
+      </div>
+
+      <div class="card">
+        <h3>Poll interval</h3>
+        <div class="row" style="margin-top:10px">
+          <input id="poll-seconds" type="number" min="10" value="${settings.pollIntervalSeconds}" style="width:120px" />
+          <span class="muted small">seconds between audit-log polls</span>
+          <button class="btn btn-sm" id="save-poll">Save</button>
+        </div>
+      </div>
+
+      <div class="card">
+        <h3>Change password</h3>
+        <div class="grid grid-3" style="margin-top:12px">
+          <div class="field"><label>Current</label><input id="pw-current" type="password" /></div>
+          <div class="field"><label>New</label><input id="pw-new" type="password" /></div>
+          <div class="field"><label>Confirm</label><input id="pw-confirm" type="password" /></div>
+        </div>
+        <button class="btn" id="pw-save" style="margin-top:12px">Update password</button>
+      </div>
+
+      ${
+        group
+          ? `<div class="card">
+        <h3>Danger zone</h3>
+        <p class="muted small">Removing a group deletes its cached audit log, members and recovery queue.</p>
+        <button class="btn btn-danger" id="s-delete" style="margin-top:10px">Remove group ${group.id}</button>
+      </div>`
+          : ''
+      }
+    </div>
+  `;
+
+  if (group) {
+    $('#s-save').addEventListener('click', async () => {
+      const body = {
+        webhookUrl: $('#s-webhook').value.trim(),
+        enabled: $('#s-enabled').checked,
+      };
+      if ($('#s-key').value.trim()) body.apiKey = $('#s-key').value.trim();
+      if ($('#s-cookie').value.trim()) body.cookie = $('#s-cookie').value.trim();
+      try {
+        await api(`/api/groups/${state.groupId}`, { method: 'PATCH', body });
+        toast('Credentials saved', 'success');
+        renderSettings();
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+
+    $('#s-test').addEventListener('click', async (e) => {
+      e.target.disabled = true;
+      const host = $('#s-results');
+      host.innerHTML = '<div class="loading"><span class="spinner"></span> Testing…</div>';
+      try {
+        const res = await api(`/api/groups/${state.groupId}/test`, { method: 'POST', body: {} });
+        host.innerHTML = `<div class="table-wrap"><table><tbody>${res.results
+          .map(
+            (r) => `<tr><td>${esc(r.label)}</td><td>${
+              r.ok ? '<span class="chip good">ok</span>' : '<span class="chip bad">fail</span>'
+            }</td><td class="small muted">${esc(typeof r.detail === 'string' ? r.detail : JSON.stringify(r.detail))}</td></tr>`,
+          )
+          .join('')}</tbody></table></div>`;
+      } catch (err) {
+        host.innerHTML = `<div class="danger-box">${esc(err.message)}</div>`;
+      } finally {
+        e.target.disabled = false;
+      }
+    });
+
+    $('#s-testhook').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/settings/test-webhook', {
+          method: 'POST',
+          body: { groupId: state.groupId, webhookUrl: $('#s-webhook').value.trim() || undefined },
+        });
+        toast(res.ok ? 'Webhook delivered' : 'Webhook was rejected', res.ok ? 'success' : 'error');
+      } catch (err) {
+        toast(err.message, 'error');
+      }
+    });
+
+    $('#s-delete').addEventListener('click', async () => {
+      if (!confirm(`Remove group ${state.groupId} and all cached data?`)) return;
+      await api(`/api/groups/${state.groupId}`, { method: 'DELETE' });
+      toast('Group removed', 'success');
+      state.groupId = null;
+      await loadGroups();
+      location.hash = '#/overview';
+      route();
+    });
+  }
+
+  $('#copy-token').addEventListener('click', async () => {
+    await navigator.clipboard.writeText($('#api-token').value);
+    toast('Token copied', 'success');
+  });
+
+  $('#save-poll').addEventListener('click', async () => {
+    try {
+      await api('/api/settings/poll-interval', { method: 'POST', body: { seconds: Number($('#poll-seconds').value) } });
+      toast('Poll interval updated', 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  $('#pw-save').addEventListener('click', async () => {
+    if ($('#pw-new').value !== $('#pw-confirm').value) return toast('Passwords do not match', 'error');
+    try {
+      await api('/api/password', {
+        method: 'POST',
+        body: { currentPassword: $('#pw-current').value, newPassword: $('#pw-new').value },
+      });
+      toast('Password updated — please sign in again', 'success');
+      setTimeout(() => location.reload(), 1200);
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+}
+
+function needGroup() {
+  $('#view').innerHTML = `<div class="card"><div class="empty">
+    No group selected. <button class="btn btn-primary btn-sm" id="need-add" style="margin-left:8px">Add a group</button>
+  </div></div>`;
+  $('#need-add').addEventListener('click', openAddGroup);
+}
+
+// ---------------------------------------------------------------------------
+// Live status polling
+// ---------------------------------------------------------------------------
+async function refreshBadge() {
+  if ($('#app-view').classList.contains('hidden') || !state.user) return;
+  try {
+    const alerts = await api('/api/alerts?limit=100&acknowledged=0');
+    updateAlertBadge(alerts.length);
+  } catch {
+    /* ignore */
+  }
+}
+
+setInterval(refreshBadge, 30_000);
+
+boot().catch((err) => {
+  document.body.innerHTML = `<div style="padding:40px;font-family:sans-serif;color:#e6edf3"><h2>Dashboard failed to load</h2><pre>${esc(
+    err.message,
+  )}</pre></div>`;
+});

@@ -1,0 +1,605 @@
+// SQLite persistence. Uses Node's built-in node:sqlite (Node >= 22.5), so the
+// project has zero runtime dependencies.
+import { DatabaseSync } from 'node:sqlite';
+import fs from 'node:fs';
+import path from 'node:path';
+import { nowIso, safeJsonParse } from './util.js';
+
+const SCHEMA = `
+CREATE TABLE IF NOT EXISTS settings (
+  key TEXT PRIMARY KEY,
+  value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS groups (
+  id INTEGER PRIMARY KEY,
+  name TEXT,
+  icon_url TEXT,
+  api_key TEXT,
+  cookie TEXT,
+  webhook_url TEXT,
+  enabled INTEGER NOT NULL DEFAULT 1,
+  policy TEXT NOT NULL DEFAULT '{}',
+  last_polled_at TEXT,
+  last_error TEXT,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS roles (
+  group_id INTEGER NOT NULL,
+  role_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  rank INTEGER NOT NULL,
+  description TEXT,
+  member_count INTEGER,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (group_id, role_id)
+);
+
+CREATE TABLE IF NOT EXISTS members (
+  group_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  username TEXT,
+  display_name TEXT,
+  role_id INTEGER,
+  role_name TEXT,
+  rank INTEGER,
+  joined_at TEXT,
+  last_synced_at TEXT,
+  PRIMARY KEY (group_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS members_group_rank ON members (group_id, rank DESC);
+
+CREATE TABLE IF NOT EXISTS actions (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id INTEGER NOT NULL,
+  action_type TEXT NOT NULL,
+  actor_id INTEGER,
+  actor_name TEXT,
+  target_id INTEGER,
+  target_name TEXT,
+  old_role_id INTEGER,
+  old_role_name TEXT,
+  new_role_id INTEGER,
+  new_role_name TEXT,
+  description TEXT,
+  created_at TEXT NOT NULL,
+  fetched_at TEXT NOT NULL,
+  source TEXT NOT NULL DEFAULT 'audit-log',
+  flagged INTEGER NOT NULL DEFAULT 0,
+  flag_reason TEXT,
+  revert_status TEXT,
+  raw TEXT,
+  UNIQUE (group_id, action_type, actor_id, target_id, created_at)
+);
+CREATE INDEX IF NOT EXISTS actions_group_created ON actions (group_id, created_at DESC);
+CREATE INDEX IF NOT EXISTS actions_group_type ON actions (group_id, action_type, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS alerts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id INTEGER NOT NULL,
+  severity TEXT NOT NULL,
+  kind TEXT NOT NULL,
+  title TEXT NOT NULL,
+  detail TEXT,
+  created_at TEXT NOT NULL,
+  acknowledged INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS alerts_group_created ON alerts (group_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS reverts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id INTEGER NOT NULL,
+  action_id INTEGER,
+  kind TEXT NOT NULL,
+  target_user_id INTEGER,
+  target_name TEXT,
+  from_role TEXT,
+  to_role TEXT,
+  status TEXT NOT NULL,
+  message TEXT,
+  automated INTEGER NOT NULL DEFAULT 0,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS reverts_group_created ON reverts (group_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS recovery (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  username TEXT,
+  role_id INTEGER,
+  role_name TEXT,
+  reason TEXT,
+  action_id INTEGER,
+  status TEXT NOT NULL DEFAULT 'pending',
+  created_at TEXT NOT NULL,
+  restored_at TEXT
+);
+CREATE INDEX IF NOT EXISTS recovery_status ON recovery (group_id, status);
+`;
+
+export const DEFAULT_POLICY = {
+  mode: 'alert', // off | alert | revert
+  windowMinutes: 5,
+  massRankThreshold: 5,
+  massKickThreshold: 3,
+  massJoinThreshold: 25,
+  rankJumpThreshold: 2,
+  protectedRank: 200, // ranks at or above this are never touched by automation
+  trustedActorIds: [], // user ids allowed to mass-rank without tripping alarms (besides owner)
+  watchTargetIds: [], // user ids that should never be touched (e.g. co-owners)
+  autoRevertRanks: true,
+  autoRevertKicks: true,
+  rejoinKicked: false, // requires a .ROBLOSECURITY cookie on the group
+  notifyWebhook: true,
+  dryRun: false,
+};
+
+export class Store {
+  constructor(file) {
+    this.file = file;
+    if (file !== ':memory:') {
+      fs.mkdirSync(path.dirname(file), { recursive: true });
+    }
+    this.db = new DatabaseSync(file);
+    this.db.exec('PRAGMA journal_mode = WAL;');
+    this.db.exec('PRAGMA foreign_keys = ON;');
+    this.db.exec(SCHEMA);
+  }
+
+  close() {
+    this.db.close();
+  }
+
+  // ---------- settings ----------
+  getSetting(key, fallback = null) {
+    const row = this.db.prepare('SELECT value FROM settings WHERE key = ?').get(key);
+    return row ? row.value : fallback;
+  }
+
+  setSetting(key, value) {
+    this.db
+      .prepare('INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value')
+      .run(key, String(value));
+  }
+
+  // ---------- groups ----------
+  listGroups() {
+    return this.db.prepare('SELECT * FROM groups ORDER BY id').all().map(hydrateGroup);
+  }
+
+  getGroup(id) {
+    const row = this.db.prepare('SELECT * FROM groups WHERE id = ?').get(Number(id));
+    return row ? hydrateGroup(row) : null;
+  }
+
+  upsertGroup(group) {
+    const existing = this.getGroup(group.id);
+    const ts = nowIso();
+    const policy = { ...DEFAULT_POLICY, ...(existing?.policy ?? {}), ...(group.policy ?? {}) };
+    if (!existing) {
+      this.db
+        .prepare(
+          `INSERT INTO groups (id, name, icon_url, api_key, cookie, webhook_url, enabled, policy, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          Number(group.id),
+          group.name ?? null,
+          group.iconUrl ?? null,
+          group.apiKey ?? null,
+          group.cookie ?? null,
+          group.webhookUrl ?? null,
+          group.enabled === false ? 0 : 1,
+          JSON.stringify(policy),
+          ts,
+          ts,
+        );
+    } else {
+      this.db
+        .prepare(
+          `UPDATE groups SET name = ?, icon_url = ?, api_key = ?, cookie = ?, webhook_url = ?, enabled = ?, policy = ?, updated_at = ?
+           WHERE id = ?`,
+        )
+        .run(
+          group.name ?? existing.name ?? null,
+          group.iconUrl ?? existing.iconUrl ?? null,
+          group.apiKey !== undefined ? group.apiKey : existing.apiKey,
+          group.cookie !== undefined ? group.cookie : existing.cookie,
+          group.webhookUrl !== undefined ? group.webhookUrl : existing.webhookUrl,
+          group.enabled === undefined ? (existing.enabled ? 1 : 0) : group.enabled ? 1 : 0,
+          JSON.stringify(policy),
+          ts,
+          Number(group.id),
+        );
+    }
+    return this.getGroup(group.id);
+  }
+
+  updateGroupState(id, { lastPolledAt, lastError, name, iconUrl }) {
+    const parts = [];
+    const args = [];
+    if (lastPolledAt !== undefined) {
+      parts.push('last_polled_at = ?');
+      args.push(lastPolledAt);
+    }
+    if (lastError !== undefined) {
+      parts.push('last_error = ?');
+      args.push(lastError);
+    }
+    if (name !== undefined) {
+      parts.push('name = ?');
+      args.push(name);
+    }
+    if (iconUrl !== undefined) {
+      parts.push('icon_url = ?');
+      args.push(iconUrl);
+    }
+    if (!parts.length) return;
+    args.push(Number(id));
+    this.db.prepare(`UPDATE groups SET ${parts.join(', ')} WHERE id = ?`).run(...args);
+  }
+
+  deleteGroup(id) {
+    const numeric = Number(id);
+    this.db.prepare('DELETE FROM groups WHERE id = ?').run(numeric);
+    for (const table of ['roles', 'members', 'actions', 'alerts', 'reverts', 'recovery']) {
+      this.db.prepare(`DELETE FROM ${table} WHERE group_id = ?`).run(numeric);
+    }
+  }
+
+  // ---------- roles ----------
+  replaceRoles(groupId, roles) {
+    const ts = nowIso();
+    const stmt = this.db.prepare(
+      `INSERT INTO roles (group_id, role_id, name, rank, description, member_count, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(group_id, role_id) DO UPDATE SET
+         name = excluded.name, rank = excluded.rank, description = excluded.description,
+         member_count = excluded.member_count, updated_at = excluded.updated_at`,
+    );
+    for (const role of roles) {
+      stmt.run(
+        Number(groupId),
+        Number(role.id ?? role.roleId),
+        role.name ?? null,
+        Number(role.rank ?? 0),
+        role.description ?? null,
+        role.memberCount ?? null,
+        ts,
+      );
+    }
+  }
+
+  listRoles(groupId) {
+    return this.db.prepare('SELECT * FROM roles WHERE group_id = ? ORDER BY rank DESC').all(Number(groupId));
+  }
+
+  findRole(groupId, { roleId, rank, name }) {
+    if (roleId !== undefined && roleId !== null) {
+      return this.db.prepare('SELECT * FROM roles WHERE group_id = ? AND role_id = ?').get(Number(groupId), Number(roleId)) ?? null;
+    }
+    if (rank !== undefined && rank !== null) {
+      return this.db.prepare('SELECT * FROM roles WHERE group_id = ? AND rank = ?').get(Number(groupId), Number(rank)) ?? null;
+    }
+    if (name) {
+      return this.db.prepare('SELECT * FROM roles WHERE group_id = ? AND name = ?').get(Number(groupId), name) ?? null;
+    }
+    return null;
+  }
+
+  // ---------- members ----------
+  upsertMembers(groupId, members) {
+    const ts = nowIso();
+    const stmt = this.db.prepare(
+      `INSERT INTO members (group_id, user_id, username, display_name, role_id, role_name, rank, joined_at, last_synced_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(group_id, user_id) DO UPDATE SET
+         username = COALESCE(excluded.username, members.username),
+         display_name = COALESCE(excluded.display_name, members.display_name),
+         role_id = excluded.role_id, role_name = excluded.role_name, rank = excluded.rank,
+         joined_at = COALESCE(excluded.joined_at, members.joined_at),
+         last_synced_at = excluded.last_synced_at`,
+    );
+    for (const m of members) {
+      stmt.run(
+        Number(groupId),
+        Number(m.userId),
+        m.username ?? null,
+        m.displayName ?? null,
+        m.roleId ?? null,
+        m.roleName ?? null,
+        m.rank ?? null,
+        m.joinedAt ?? null,
+        ts,
+      );
+    }
+  }
+
+  getMember(groupId, userId) {
+    return (
+      this.db.prepare('SELECT * FROM members WHERE group_id = ? AND user_id = ?').get(Number(groupId), Number(userId)) ?? null
+    );
+  }
+
+  listMembers(groupId, { search, rank, limit = 100, offset = 0 } = {}) {
+    const where = ['group_id = ?'];
+    const args = [Number(groupId)];
+    if (search) {
+      where.push('(LOWER(username) LIKE ? OR CAST(user_id AS TEXT) LIKE ?)');
+      const like = `%${String(search).toLowerCase()}%`;
+      args.push(like, `%${search}%`);
+    }
+    if (rank !== undefined && rank !== null && rank !== '') {
+      where.push('rank = ?');
+      args.push(Number(rank));
+    }
+    const total = this.db
+      .prepare(`SELECT COUNT(*) AS n FROM members WHERE ${where.join(' AND ')}`)
+      .get(...args).n;
+    const rows = this.db
+      .prepare(
+        `SELECT * FROM members WHERE ${where.join(' AND ')} ORDER BY rank DESC, username COLLATE NOCASE ASC LIMIT ? OFFSET ?`,
+      )
+      .all(...args, Number(limit), Number(offset));
+    return { rows, total };
+  }
+
+  countMembers(groupId) {
+    return this.db.prepare('SELECT COUNT(*) AS n FROM members WHERE group_id = ?').get(Number(groupId)).n;
+  }
+
+  removeMember(groupId, userId) {
+    this.db.prepare('DELETE FROM members WHERE group_id = ? AND user_id = ?').run(Number(groupId), Number(userId));
+  }
+
+  // ---------- actions ----------
+  /** Returns the inserted row id, or null when the row already existed. */
+  insertAction(groupId, action) {
+    try {
+      const result = this.db
+        .prepare(
+          `INSERT INTO actions (group_id, action_type, actor_id, actor_name, target_id, target_name,
+             old_role_id, old_role_name, new_role_id, new_role_name, description, created_at, fetched_at,
+             source, raw)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+        )
+        .run(
+          Number(groupId),
+          action.actionType,
+          action.actorId ?? null,
+          action.actorName ?? null,
+          action.targetId ?? null,
+          action.targetName ?? null,
+          action.oldRoleId ?? null,
+          action.oldRoleName ?? null,
+          action.newRoleId ?? null,
+          action.newRoleName ?? null,
+          action.description ?? null,
+          action.createdAt,
+          nowIso(),
+          action.source ?? 'audit-log',
+          action.raw ? JSON.stringify(action.raw) : null,
+        );
+      return Number(result.lastInsertRowid);
+    } catch (err) {
+      if (String(err.message).includes('UNIQUE')) return null;
+      throw err;
+    }
+  }
+
+  getAction(id) {
+    return this.db.prepare('SELECT * FROM actions WHERE id = ?').get(Number(id)) ?? null;
+  }
+
+  listActions(groupId, filters = {}) {
+    const where = ['group_id = ?'];
+    const args = [Number(groupId)];
+    if (filters.actionType) {
+      where.push('action_type = ?');
+      args.push(filters.actionType);
+    }
+    if (filters.actorId) {
+      where.push('actor_id = ?');
+      args.push(Number(filters.actorId));
+    }
+    if (filters.targetId) {
+      where.push('target_id = ?');
+      args.push(Number(filters.targetId));
+    }
+    if (filters.flagged === '1' || filters.flagged === 1) where.push('flagged = 1');
+    if (filters.flagged === '0' || filters.flagged === 0) where.push('flagged = 0');
+    if (filters.search) {
+      where.push('(LOWER(actor_name) LIKE ? OR LOWER(target_name) LIKE ? OR LOWER(description) LIKE ?)');
+      const like = `%${String(filters.search).toLowerCase()}%`;
+      args.push(like, like, like);
+    }
+    if (filters.since) {
+      where.push('created_at >= ?');
+      args.push(filters.since);
+    }
+    if (filters.until) {
+      where.push('created_at <= ?');
+      args.push(filters.until);
+    }
+    if (filters.revertStatus) {
+      where.push('revert_status = ?');
+      args.push(filters.revertStatus);
+    }
+    const limit = Math.min(Number(filters.limit ?? 50) || 50, 500);
+    const offset = Number(filters.offset ?? 0) || 0;
+    const clause = where.join(' AND ');
+    const total = this.db.prepare(`SELECT COUNT(*) AS n FROM actions WHERE ${clause}`).get(...args).n;
+    const rows = this.db
+      .prepare(`SELECT * FROM actions WHERE ${clause} ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?`)
+      .all(...args, limit, offset);
+    return { rows, total };
+  }
+
+  countActionsSince(groupId, since, predicate = {}) {
+    const where = ['group_id = ?', 'created_at >= ?'];
+    const args = [Number(groupId), since];
+    if (predicate.actionType) {
+      where.push('action_type = ?');
+      args.push(predicate.actionType);
+    }
+    if (predicate.actorId !== undefined && predicate.actorId !== null) {
+      where.push('actor_id = ?');
+      args.push(Number(predicate.actorId));
+    }
+    return this.db.prepare(`SELECT COUNT(*) AS n FROM actions WHERE ${where.join(' AND ')}`).get(...args).n;
+  }
+
+  setActionFlags(id, { flagged, flagReason, revertStatus }) {
+    const parts = [];
+    const args = [];
+    if (flagged !== undefined) {
+      parts.push('flagged = ?');
+      args.push(flagged ? 1 : 0);
+    }
+    if (flagReason !== undefined) {
+      parts.push('flag_reason = ?');
+      args.push(flagReason);
+    }
+    if (revertStatus !== undefined) {
+      parts.push('revert_status = ?');
+      args.push(revertStatus);
+    }
+    if (!parts.length) return;
+    args.push(Number(id));
+    this.db.prepare(`UPDATE actions SET ${parts.join(', ')} WHERE id = ?`).run(...args);
+  }
+
+  // ---------- alerts ----------
+  addAlert(alert) {
+    const result = this.db
+      .prepare('INSERT INTO alerts (group_id, severity, kind, title, detail, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+      .run(
+        Number(alert.groupId),
+        alert.severity ?? 'warning',
+        alert.kind ?? 'general',
+        alert.title,
+        alert.detail ?? null,
+        alert.createdAt ?? nowIso(),
+      );
+    return Number(result.lastInsertRowid);
+  }
+
+  listAlerts({ groupId, limit = 50, severity, acknowledged } = {}) {
+    const where = [];
+    const args = [];
+    if (groupId) {
+      where.push('group_id = ?');
+      args.push(Number(groupId));
+    }
+    if (severity) {
+      where.push('severity = ?');
+      args.push(severity);
+    }
+    if (acknowledged === 0 || acknowledged === '0') where.push('acknowledged = 0');
+    const clause = where.length ? `WHERE ${where.join(' AND ')}` : '';
+    return this.db
+      .prepare(`SELECT * FROM alerts ${clause} ORDER BY created_at DESC, id DESC LIMIT ?`)
+      .all(...args, Math.min(Number(limit) || 50, 500));
+  }
+
+  acknowledgeAlert(id) {
+    this.db.prepare('UPDATE alerts SET acknowledged = 1 WHERE id = ?').run(Number(id));
+  }
+
+  acknowledgeAllAlerts(groupId) {
+    if (groupId) {
+      this.db.prepare('UPDATE alerts SET acknowledged = 1 WHERE group_id = ?').run(Number(groupId));
+    } else {
+      this.db.prepare('UPDATE alerts SET acknowledged = 1').run();
+    }
+  }
+
+  // ---------- reverts ----------
+  addRevert(revert) {
+    const result = this.db
+      .prepare(
+        `INSERT INTO reverts (group_id, action_id, kind, target_user_id, target_name, from_role, to_role, status, message, automated, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      )
+      .run(
+        Number(revert.groupId),
+        revert.actionId ?? null,
+        revert.kind,
+        revert.targetUserId ?? null,
+        revert.targetName ?? null,
+        revert.fromRole ?? null,
+        revert.toRole ?? null,
+        revert.status,
+        revert.message ?? null,
+        revert.automated ? 1 : 0,
+        nowIso(),
+      );
+    return Number(result.lastInsertRowid);
+  }
+
+  listReverts({ groupId, limit = 50 } = {}) {
+    const where = groupId ? 'WHERE group_id = ?' : '';
+    const args = groupId ? [Number(groupId)] : [];
+    return this.db
+      .prepare(`SELECT * FROM reverts ${where} ORDER BY created_at DESC, id DESC LIMIT ?`)
+      .all(...args, Math.min(Number(limit) || 50, 500));
+  }
+
+  // ---------- recovery queue ----------
+  addRecovery(entry) {
+    const existing = this.db
+      .prepare("SELECT * FROM recovery WHERE group_id = ? AND user_id = ? AND status = 'pending'")
+      .get(Number(entry.groupId), Number(entry.userId));
+    if (existing) return existing.id;
+    const result = this.db
+      .prepare(
+        `INSERT INTO recovery (group_id, user_id, username, role_id, role_name, reason, action_id, status, created_at)
+         VALUES (?, ?, ?, ?, ?, ?, ?, 'pending', ?)`,
+      )
+      .run(
+        Number(entry.groupId),
+        Number(entry.userId),
+        entry.username ?? null,
+        entry.roleId ?? null,
+        entry.roleName ?? null,
+        entry.reason ?? null,
+        entry.actionId ?? null,
+        nowIso(),
+      );
+    return Number(result.lastInsertRowid);
+  }
+
+  listRecovery(groupId, status = 'pending') {
+    return this.db
+      .prepare('SELECT * FROM recovery WHERE group_id = ? AND status = ? ORDER BY created_at DESC')
+      .all(Number(groupId), status);
+  }
+
+  resolveRecovery(id, status = 'restored') {
+    this.db.prepare('UPDATE recovery SET status = ?, restored_at = ? WHERE id = ?').run(status, nowIso(), Number(id));
+  }
+}
+
+function hydrateGroup(row) {
+  return {
+    id: row.id,
+    name: row.name,
+    iconUrl: row.icon_url,
+    apiKey: row.api_key,
+    cookie: row.cookie,
+    webhookUrl: row.webhook_url,
+    enabled: Boolean(row.enabled),
+    policy: { ...DEFAULT_POLICY, ...(safeJsonParse(row.policy, {}) ?? {}) },
+    lastPolledAt: row.last_polled_at,
+    lastError: row.last_error,
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+  };
+}
+
+export function parsePolicyJson(text) {
+  return safeJsonParse(text, null);
+}
