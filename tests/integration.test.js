@@ -111,6 +111,35 @@ test('monitor polls, detects and alerts on a raid', async () => {
   monitor.stop();
 });
 
+test('role refresh failures report the real cause and halt polling until roles are available', async () => {
+  const { store } = makeStore();
+  const monitor = new Monitor({ store });
+  mockRoblox.state.auditEntries = [auditEntry({ actionType: 'ChangeRank', actorId: 10, actorName: 'Actor', targetId: 42, targetName: 'Member', oldRole: 'Member', newRole: 'Admin' })];
+  store.replaceRoles(555, mock.ROLES);
+  mockRoblox.state.roleReadStatus = 401;
+  try {
+    await monitor.tick();
+    assert.match(store.getGroup(555).lastError, /Role refresh failed: Invalid API Key \(HTTP 401\)/);
+    assert.equal(store.listActions(555).total, 0, 'neither stale roles nor audit entries are processed');
+    assert.equal(store.listRoles(555).length, mock.ROLES.length, 'cached roles remain intact');
+    assert.equal(mockRoblox.state.roleWriteAttempts, 0);
+    mockRoblox.state.roleReadStatus = 0;
+    mockRoblox.state.emptyRoles = true;
+    await monitor.tick();
+    assert.match(store.getGroup(555).lastError, /Roblox returned no roles/);
+    assert.equal(store.listActions(555).total, 0);
+    mockRoblox.state.emptyRoles = false;
+    await monitor.tick();
+    assert.equal(store.getGroup(555).lastError, null);
+    assert.equal(store.listActions(555).total, 1, 'polling resumes when role refresh succeeds');
+  } finally {
+    mockRoblox.state.roleReadStatus = 0;
+    mockRoblox.state.emptyRoles = false;
+    monitor.stop();
+    store.close();
+  }
+});
+
 test('polling is idempotent (no duplicate rows)', async () => {
   const { store } = makeStore();
   mockRoblox.state.auditEntries = [
