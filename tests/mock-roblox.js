@@ -40,11 +40,12 @@ export function createMockRoblox({ groupId = 555 } = {}) {
 
     // --- roles ---
     if (url.pathname === `/v1/groups/${groupId}/roles`) {
-      return json(200, { roles: ROLES });
+      return json(200, { roles: state.emptyRoles ? [] : ROLES });
     }
     if (url.pathname === `/cloud/v2/groups/${groupId}/roles`) {
+      if (state.roleReadStatus) return json(state.roleReadStatus, { message: 'Invalid API Key' });
       return json(200, {
-        groupRoles: ROLES.map((r) => ({
+        groupRoles: (state.emptyRoles ? [] : ROLES).map((r) => ({
           id: String(r.id),
           displayName: r.name,
           rank: r.rank,

@@ -63,17 +63,17 @@ export class Monitor {
     const api = new GroupApi(group);
     const policy = group.policy;
 
-    // Refresh roles (cheap, and needed for rank math).
-    let roles = group.roles;
+    // Rank-based detection and remediation require current role data. A failed
+    // refresh must not silently use missing or stale roles, or hide its cause.
+    let fresh;
     try {
-      const fresh = await api.getRoles();
-      if (fresh.length) {
-        this.store.replaceRoles(group.id, fresh);
-        roles = this.store.listRoles(group.id).map((r) => ({ ...r, id: r.role_id }));
-      }
+      fresh = await api.getRoles();
     } catch (err) {
-      logger.debug(`Role refresh failed for ${group.id}: ${err.message}`);
+      throw new Error(`Role refresh failed: ${err.message}`);
     }
+    if (!fresh.length) throw new Error('Role refresh failed: Roblox returned no roles');
+    this.store.replaceRoles(group.id, fresh);
+    const roles = this.store.listRoles(group.id).map((r) => ({ ...r, id: r.role_id }));
     const rolesById = rolesByRankMap(roles);
 
     let page;
