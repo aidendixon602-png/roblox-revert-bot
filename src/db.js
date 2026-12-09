@@ -3,6 +3,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { nowIso, safeJsonParse } from './util.js';
 import { DEFAULT_JOIN_GATE } from './joinGateConfig.js';
 
@@ -76,6 +77,24 @@ CREATE TABLE IF NOT EXISTS actions (
 );
 CREATE INDEX IF NOT EXISTS actions_group_created ON actions (group_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS actions_group_type ON actions (group_id, action_type, created_at DESC);
+
+-- Read-only archive of fetched historical pages. Kept separate from actions so
+-- importing history cannot trigger the live monitor or automatic reverts.
+CREATE TABLE IF NOT EXISTS incident_archive (
+  group_id INTEGER NOT NULL,
+  fingerprint TEXT NOT NULL,
+  actor_id INTEGER NOT NULL,
+  actor_name TEXT,
+  target_id INTEGER,
+  target_name TEXT,
+  action_type TEXT NOT NULL,
+  description TEXT,
+  details TEXT,
+  created_at TEXT NOT NULL,
+  saved_at TEXT NOT NULL,
+  PRIMARY KEY (group_id, fingerprint)
+);
+CREATE INDEX IF NOT EXISTS incident_archive_group_time ON incident_archive (group_id, created_at DESC);
 
 CREATE TABLE IF NOT EXISTS alerts (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -248,9 +267,10 @@ export class Store {
   deleteGroup(id) {
     const numeric = Number(id);
     this.db.prepare('DELETE FROM groups WHERE id = ?').run(numeric);
-    for (const table of ['roles', 'members', 'actions', 'alerts', 'reverts', 'recovery']) {
+    for (const table of ['roles', 'members', 'actions', 'alerts', 'reverts', 'recovery', 'incident_archive']) {
       this.db.prepare(`DELETE FROM ${table} WHERE group_id = ?`).run(numeric);
     }
+    this.db.prepare('DELETE FROM settings WHERE key = ?').run(`incident.draft.${numeric}`);
   }
 
   // ---------- roles ----------
@@ -441,6 +461,35 @@ export class Store {
     return { rows, total };
   }
 
+  // Archive only explicitly fetched incident pages; never feed these rows into detection.
+  archiveIncidentActions(groupId, entries) {
+    const stmt = this.db.prepare(`INSERT OR IGNORE INTO incident_archive
+      (group_id, fingerprint, actor_id, actor_name, target_id, target_name, action_type, description, details, created_at, saved_at)
+      VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+    const savedAt = nowIso();
+    let inserted = 0;
+    for (const entry of entries) {
+      const details = entry.raw?.description ?? entry.raw?.Description ?? null;
+      const fingerprint = createHash('sha256').update(JSON.stringify([
+        entry.actorId, entry.targetId, entry.actionType, entry.createdAt, details,
+      ])).digest('hex');
+      inserted += Number(stmt.run(Number(groupId), fingerprint, entry.actorId, entry.actorName ?? null,
+        entry.targetId ?? null, entry.targetName ?? null, entry.actionType, entry.description ?? null,
+        JSON.stringify(details), entry.createdAt, savedAt).changes);
+    }
+    return inserted;
+  }
+
+  listIncidentArchive(groupId, { limit = 50, offset = 0 } = {}) {
+    limit = Math.max(1, Math.min(100, Math.trunc(Number(limit) || 50)));
+    offset = Math.max(0, Math.min(1000000, Math.trunc(Number(offset) || 0)));
+    const total = this.db.prepare('SELECT COUNT(*) AS n FROM incident_archive WHERE group_id = ?').get(Number(groupId)).n;
+    const rows = this.db.prepare(`SELECT actor_id, actor_name, target_id, target_name, action_type, description, details, created_at, saved_at
+      FROM incident_archive WHERE group_id = ? ORDER BY created_at DESC, fingerprint DESC LIMIT ? OFFSET ?`).all(Number(groupId), limit, offset)
+      .map((row) => ({ ...row, details: safeJsonParse(row.details, null) }));
+    return { total, rows, limit, offset };
+  }
+
   countActionsSince(groupId, since, predicate = {}) {
     const where = ['group_id = ?', 'created_at >= ?'];
     const args = [Number(groupId), since];
@@ -543,12 +592,23 @@ export class Store {
     return Number(result.lastInsertRowid);
   }
 
-  listReverts({ groupId, limit = 50 } = {}) {
-    const where = groupId ? 'WHERE group_id = ?' : '';
-    const args = groupId ? [Number(groupId)] : [];
+  listReverts({ groupId, kind, limit = 50 } = {}) {
+    const conditions = [];
+    const args = [];
+    if (groupId) { conditions.push('group_id = ?'); args.push(Number(groupId)); }
+    if (kind) { conditions.push('kind = ?'); args.push(kind); }
+    const where = conditions.length ? `WHERE ${conditions.join(' AND ')}` : '';
     return this.db
       .prepare(`SELECT * FROM reverts ${where} ORDER BY created_at DESC, id DESC LIMIT ?`)
       .all(...args, Math.min(Number(limit) || 50, 500));
+  }
+
+  listRevertsPage({ groupId, kind, limit = 50, offset = 0 }) {
+    limit = Math.max(1, Math.min(100, Math.trunc(Number(limit) || 50)));
+    offset = Math.max(0, Math.min(1000000, Math.trunc(Number(offset) || 0)));
+    const total = this.db.prepare('SELECT COUNT(*) AS n FROM reverts WHERE group_id = ? AND kind = ?').get(Number(groupId), kind).n;
+    const rows = this.db.prepare('SELECT * FROM reverts WHERE group_id = ? AND kind = ? ORDER BY created_at DESC, id DESC LIMIT ? OFFSET ?').all(Number(groupId), kind, limit, offset);
+    return { rows, total, limit, offset };
   }
 
   // ---------- recovery queue ----------

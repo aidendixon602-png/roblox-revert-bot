@@ -330,6 +330,41 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     sendJson(ctx.res, 200, { ok: true, total });
   });
 
+  // Persist harmless form values per group; never persist executable previews.
+  r.get('/api/groups/:id/incident/draft', requireAuth, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    sendJson(ctx.res, 200, safeJsonParse(store.getSetting(`incident.draft.${group.id}`), null));
+  });
+  r.put('/api/groups/:id/incident/draft', requireAuth, csrfGuard, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    const body = await readJsonBody(ctx.req);
+    if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'A JSON object is required');
+    const optionalId = (value) => {
+      if (value === null || value === undefined || value === '') return '';
+      const text = String(value);
+      if (!/^[1-9]\d*$/.test(text) || !Number.isSafeInteger(Number(text))) throw new HttpError(400, 'Invalid user or role ID');
+      return text;
+    };
+    const optionalDate = (value) => {
+      if (value === null || value === undefined || value === '') return null;
+      if (typeof value !== 'string' || !/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,3})?Z$/.test(value) || !Number.isFinite(Date.parse(value))) throw new HttpError(400, 'Invalid UTC date');
+      const normalized = new Date(value).toISOString();
+      if (normalized.slice(0, 19) !== value.slice(0, 19)) throw new HttpError(400, 'Invalid UTC date');
+      return normalized;
+    };
+    const draft = { actorId: optionalId(body.actorId), since: optionalDate(body.since), until: optionalDate(body.until), roleId: optionalId(body.roleId) };
+    store.setSetting(`incident.draft.${group.id}`, JSON.stringify(draft));
+    sendJson(ctx.res, 200, draft);
+  });
+  r.get('/api/groups/:id/incident/archive', requireAuth, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    sendJson(ctx.res, 200, store.listIncidentArchive(group.id, { offset: ctx.query.get('offset'), limit: ctx.query.get('limit') }));
+  });
+  r.get('/api/groups/:id/incident/history', requireAuth, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    sendJson(ctx.res, 200, store.listRevertsPage({ groupId: group.id, kind: 'incident-role-assignment', limit: ctx.query.get('limit'), offset: ctx.query.get('offset') }));
+  });
+
   // Historical recovery is isolated from the live monitor; fetching does not trigger automation.
   r.post('/api/groups/:id/incident/search', requireAuth, csrfGuard, async (ctx) => {
     sendJson(ctx.res, 200, await incident.search(freshGroup(ctx.params.id), ctx.session.token, await readJsonBody(ctx.req)));
@@ -525,6 +560,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     sendJson(ctx.res, 200, {
       apiToken: ensureApiToken(store),
       pollIntervalSeconds: Math.round(monitor.pollIntervalMs / 1000),
+      passwordFromEnvironment: Boolean(config.adminPassword),
       defaults: DEFAULT_POLICY,
     });
   });
@@ -550,7 +586,9 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     const body = await readJsonBody(ctx.req);
     const seconds = Number(body.seconds);
     if (!Number.isFinite(seconds) || seconds < 10) throw new HttpError(400, 'Interval must be at least 10 seconds');
-    monitor.start(seconds);
+    const interval = Math.round(seconds);
+    store.setSetting('monitor.poll_interval_seconds', interval);
+    monitor.start(interval);
     sendJson(ctx.res, 200, { ok: true, intervalSeconds: Math.round(monitor.pollIntervalMs / 1000) });
   });
 

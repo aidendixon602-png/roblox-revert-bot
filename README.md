@@ -189,6 +189,29 @@ All settings are environment variables (or `.env`):
 | `LOG_JSON` | – | `1` for structured logs |
 | `COOKIE_SECURE` | – | `1` when serving over HTTPS |
 
+## Saving and backing up data
+
+The bot stores group configuration, cached audit records, alerts, role/member
+cache, recovery search settings, matching entries from fetched incident pages,
+and recovery results in
+its SQLite database (normally `data/revert-bot.db`). Keep running from the same
+folder and keep the `data` directory when updating or reinstalling. Docker
+Compose stores it in the `revert-bot-data` named volume; deleting the volume
+removes the saved data. The database is local to the server, not automatically
+synced across computers or backed up.
+
+For a simple backup, **stop the bot first**, then copy the whole `data` folder
+(or back up the Docker volume) to a secure location. Also keep a separate,
+secure copy of your `.env` if you customized it. Restore to the same data
+location before restarting. If you set `DB_FILE` or `DATA_DIR`, back up that
+custom location instead. The database and `.env` can contain sensitive
+credentials in plaintext: protect backups and never upload or share them.
+Searches and previews that are still in progress are not persisted as executable
+operations; repeat the search and review before making any changes. A dashboard
+polling interval is saved; `POLL_INTERVAL_SECONDS` supplies the initial default.
+If `ADMIN_PASSWORD` is set in the environment or `.env`, it takes precedence
+over dashboard password changes when the bot restarts.
+
 ## Security notes
 
 - Single-admin authentication with scrypt password hashing and HttpOnly, SameSite=Lax session
@@ -280,8 +303,10 @@ Roblox documents this behavior in its [multiple-roles announcement](https://devf
 Use **Raid recovery** instead to review an actor's history one page at a time:
 
 1. Add the group with a user-owned Open Cloud API key that can read the audit
-   log and assign the relevant role. Get the actor's numeric user ID, and enter
-   the incident start and end times in your local timezone.
+   log and assign the relevant role. Get the actor's numeric user ID. Use the
+   current-time buttons or quick ranges (last hour, 24 hours, today, 7 days or
+   30 days), or choose the incident start and end in your device's local time.
+   The selected end minute is included in full.
 2. Search, and compare each entry with Roblox's audit log. Select only targets
    you have independently verified should receive the chosen role. Audit action
    names and fields vary; this tool does **not** infer that a selected event
@@ -293,8 +318,14 @@ Use **Raid recovery** instead to review an actor's history one page at a time:
    PATCH. Check the individual results and verify in Roblox. The API key owner
    must have sufficient permissions and role hierarchy.
 4. Repeat for the rest of the current page, then load the next older page.
-   Search sessions and previews expire; start over if needed. The tool only
-   searches pages Roblox returns, so it cannot guarantee complete history.
+   Search settings, the selected role, matching entries from fetched pages and
+   recovery results are saved in the bot's database per group and survive a
+   server restart. View saved entries and past results on the recovery screen.
+   Archived entries
+   are read-only; search again to make a new preview. Checkboxes, active search
+   sessions and confirmation previews expire for safety. The tool only saves
+   matching entries from pages you actually load and cannot guarantee Roblox
+   returned all history.
    Memberships are looked up by user ID; missing members are skipped rather
    than guessed. A timeout can have an unknown outcome:
    verify in Roblox before retrying. Results are recorded in the local reverts

@@ -1,4 +1,5 @@
 // Revert Bot dashboard. Vanilla ES modules, no build step.
+import { formatLocalDateTime, parseLocalDateTime, incidentRange } from './incidentTime.js';
 const $ = (sel, root = document) => root.querySelector(sel);
 const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
 
@@ -624,6 +625,7 @@ async function renderAudit() {
 // ---------------------------------------------------------------------------
 // Historical incident recovery. Nothing is selected or written automatically.
 // ---------------------------------------------------------------------------
+const incidentDraftQueues = new Map();
 async function renderIncident() {
   if (!state.groupId) return needGroup();
   const groupId = state.groupId;
@@ -631,6 +633,16 @@ async function renderIncident() {
   let token = null;
   let roles = [];
   let page = null;
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading saved recovery settings…</div>';
+  let draft;
+  let previousSaveFailed = false;
+  try {
+    await (incidentDraftQueues.get(groupId) ?? Promise.resolve()).catch(() => { previousSaveFailed = true; });
+    draft = await api(`/api/groups/${groupId}/incident/draft`);
+  }
+  catch (err) { view.innerHTML = `<div class="danger-box">Could not load saved recovery settings: ${esc(err.message)}</div>`; return; }
+  if (state.groupId !== groupId || state.page !== 'incident') return;
+  let savedRoleId = draft?.roleId ?? '';
   view.innerHTML = `
     <div class="stack" style="max-width:1000px">
       <div class="warn-box"><strong>Review carefully.</strong> This tool adds the role you choose to every selected target. It does not prove that an entry removed that role, or that a later change was illegitimate. Check the Roblox audit log first. Other roles are not intentionally removed.</div>
@@ -638,15 +650,84 @@ async function renderIncident() {
         <h3>Find an incident</h3>
         <div class="grid grid-3">
           <div class="field"><label for="incident-actor">Actor’s numeric user ID</label><input id="incident-actor" type="number" min="1" required /></div>
-          <div class="field"><label for="incident-from">From (your local time)</label><input id="incident-from" type="datetime-local" required /></div>
-          <div class="field"><label for="incident-to">To (your local time)</label><input id="incident-to" type="datetime-local" required /></div>
+          <div class="field"><label for="incident-from">From (your local time)</label><input id="incident-from" type="datetime-local" required /><button type="button" class="btn btn-sm" id="incident-from-now">Use current time</button></div>
+          <div class="field"><label for="incident-to">To (your local time)</label><input id="incident-to" type="datetime-local" required /><button type="button" class="btn btn-sm" id="incident-to-now">Use current time</button></div>
         </div>
+        <div><span class="muted small">Quick range (ends at current time)</span><div class="row" style="margin-top:6px">
+          <button type="button" class="btn btn-sm" id="incident-hour">Last hour</button><button type="button" class="btn btn-sm" id="incident-day">Last 24 hours</button><button type="button" class="btn btn-sm" id="incident-today">Today</button><button type="button" class="btn btn-sm" id="incident-week">Last 7 days</button><button type="button" class="btn btn-sm" id="incident-month">Last 30 days</button>
+        </div></div>
         <button class="btn btn-primary" type="submit">Search audit history</button>
-        <p class="muted small">Searches Roblox one page at a time. History may be incomplete or unavailable. Only entries for this actor within the selected times are shown.</p>
+        <p class="muted small">Times use this device’s timezone. The end includes the whole selected minute. Matching entries from each fetched page are saved to this bot; Roblox may have incomplete or unavailable history.</p>
+        <p id="incident-save-status" class="muted small" aria-live="polite">${previousSaveFailed ? 'The previous save failed; check these settings and save again.' : draft ? 'Search settings loaded from this bot.' : 'Choose a quick range; settings save when changed.'}</p>
       </form>
       <div id="incident-page"></div>
       <div id="incident-results" aria-live="polite"></div>
+      <div class="card stack"><div><h3>Saved audit history</h3><p class="muted small">Matching entries from pages you have fetched are saved on this bot. They are read-only: search Roblox again and review before making changes. Selected checkboxes and previews expire for safety.</p></div><button type="button" class="btn" id="incident-archive-show">View saved audit history</button><div id="incident-archive"></div></div>
+      <div class="card"><h3>Recent recovery results</h3><p class="muted small">Recorded on this bot, including failed attempts.</p><div id="incident-history"></div></div>
     </div>`;
+
+  const actorInput = $('#incident-actor');
+  const fromInput = $('#incident-from');
+  const toInput = $('#incident-to');
+  const saveStatus = $('#incident-save-status');
+  const defaults = incidentRange('day');
+  actorInput.value = draft?.actorId ?? '';
+  fromInput.value = draft ? (draft.since ? formatLocalDateTime(new Date(draft.since)) : '') : defaults.from;
+  toInput.value = draft ? (draft.until ? formatLocalDateTime(new Date(draft.until)) : '') : defaults.to;
+  let saveVersion = 0;
+  function saveDraft() {
+    const version = ++saveVersion;
+    const since = parseLocalDateTime(fromInput.value);
+    const until = parseLocalDateTime(toInput.value);
+    const snapshot = { actorId: actorInput.value, since: since ? since.toISOString() : null, until: until ? until.toISOString() : null, roleId: savedRoleId };
+    saveStatus.textContent = 'Saving search settings…';
+    const previous = incidentDraftQueues.get(groupId) ?? Promise.resolve();
+    const pending = previous.catch(() => {}).then(() => api(`/api/groups/${groupId}/incident/draft`, { method: 'PUT', body: snapshot }));
+    incidentDraftQueues.set(groupId, pending);
+    pending.then(() => { if (version === saveVersion) saveStatus.textContent = 'Search settings saved to this bot.'; })
+      .catch(() => { if (version === saveVersion) saveStatus.textContent = 'Could not save search settings. Check your connection and try again.'; });
+    return pending;
+  }
+  [actorInput, fromInput, toInput].forEach((input) => input.addEventListener('change', () => { saveDraft().catch(() => {}); }));
+  // Capture an actor ID as it is typed; ordered writes avoid stale responses overwriting newer values.
+  actorInput.addEventListener('input', () => { saveDraft().catch(() => {}); });
+  for (const [button, preset] of [['incident-hour', 'hour'], ['incident-day', 'day'], ['incident-today', 'today'], ['incident-week', 'week'], ['incident-month', 'month']]) {
+    $(`#${button}`).addEventListener('click', () => {
+      const range = incidentRange(preset);
+      fromInput.value = range.from; toInput.value = range.to;
+      saveDraft().catch(() => {});
+    });
+  }
+  $('#incident-from-now').addEventListener('click', () => { fromInput.value = formatLocalDateTime(new Date()); saveDraft().catch(() => {}); });
+  $('#incident-to-now').addEventListener('click', () => { toInput.value = formatLocalDateTime(new Date()); saveDraft().catch(() => {}); });
+
+  async function loadHistory(offset = 0) {
+    const host = $('#incident-history');
+    try {
+      const data = await api(`/api/groups/${groupId}/incident/history?limit=50&offset=${offset}`);
+      if (state.groupId !== groupId || state.page !== 'incident') return;
+      host.innerHTML = data.rows.length ? `<div class="table-wrap"><table><thead><tr><th>When</th><th>Member</th><th>Role</th><th>Status</th><th>Detail</th></tr></thead><tbody>${data.rows.map((r) => `<tr><td>${esc(fmtDateTime(r.created_at))}</td><td>${esc(r.target_name ?? 'Unknown')} · ${esc(r.target_user_id ?? '—')}</td><td>${esc(r.to_role ?? '—')}</td><td>${esc(r.status)}</td><td>${esc(r.message ?? '')}</td></tr>`).join('')}</tbody></table></div><div class="row" style="margin-top:10px"><span class="muted small">${data.offset + 1}–${Math.min(data.offset + data.rows.length, data.total)} of ${data.total}</span><button type="button" class="btn btn-sm" id="history-newer" ${data.offset <= 0 ? 'disabled' : ''}>← Newer</button><button type="button" class="btn btn-sm" id="history-older" ${data.offset + data.rows.length >= data.total ? 'disabled' : ''}>Older →</button></div>` : '<p class="muted small">No recovery attempts yet.</p>';
+      if (data.rows.length) {
+        $('#history-newer').addEventListener('click', () => loadHistory(Math.max(0, data.offset - data.limit)));
+        $('#history-older').addEventListener('click', () => loadHistory(data.offset + data.limit));
+      }
+    } catch (err) { host.innerHTML = `<div class="danger-box">Could not load recovery results: ${esc(err.message)}</div>`; }
+  }
+  async function loadArchive(offset = 0) {
+    const host = $('#incident-archive');
+    host.innerHTML = '<div class="loading">Loading saved history…</div>';
+    try {
+      const data = await api(`/api/groups/${groupId}/incident/archive?limit=50&offset=${offset}`);
+      if (state.groupId !== groupId || state.page !== 'incident') return;
+      host.innerHTML = data.rows.length ? `<div class="table-wrap"><table><thead><tr><th>When</th><th>Actor</th><th>Target</th><th>Action</th><th>Details</th></tr></thead><tbody>${data.rows.map((r) => `<tr><td>${esc(fmtDateTime(r.created_at))}</td><td>${esc(r.actor_name ?? r.actor_id)} · ${esc(r.actor_id)}</td><td>${esc(r.target_name ?? 'Unknown')} · ${esc(r.target_id ?? '—')}</td><td>${esc(r.action_type)}</td><td>${esc(r.description ?? '')}<br>${esc(JSON.stringify(r.details ?? {}))}</td></tr>`).join('')}</tbody></table></div><div class="row" style="margin-top:10px"><span class="muted small">${data.offset + 1}–${Math.min(data.offset + data.rows.length, data.total)} of ${data.total}</span><button type="button" class="btn btn-sm" id="archive-newer" ${data.offset <= 0 ? 'disabled' : ''}>← Newer</button><button type="button" class="btn btn-sm" id="archive-older" ${data.offset + data.rows.length >= data.total ? 'disabled' : ''}>Older →</button></div>` : '<p class="muted small">No saved pages yet. Search and load pages to save them.</p>';
+      if (data.rows.length) {
+        $('#archive-newer').addEventListener('click', () => loadArchive(Math.max(0, data.offset - data.limit)));
+        $('#archive-older').addEventListener('click', () => loadArchive(data.offset + data.limit));
+      }
+    } catch (err) { host.innerHTML = `<div class="danger-box">Could not load saved history: ${esc(err.message)}</div>`; }
+  }
+  $('#incident-archive-show').addEventListener('click', () => loadArchive());
+  loadHistory();
 
   function renderPage() {
     const host = $('#incident-page');
@@ -663,12 +744,18 @@ async function renderIncident() {
         <div class="row"><button class="btn btn-primary" id="incident-preview">Preview selected</button><button class="btn" id="incident-next" ${page.hasNext ? '' : 'disabled'}>Load older page →</button></div>
         <p class="muted small">Loading the next page replaces this page. Selected entries are not carried over.</p>
       </div>`;
+    $('#incident-role').value = savedRoleId;
+    $('#incident-role').addEventListener('change', () => { savedRoleId = $('#incident-role').value; saveDraft().catch(() => {}); });
     $('#incident-next').addEventListener('click', async (event) => {
       event.currentTarget.disabled = true;
       try {
         page = await api(`/api/groups/${groupId}/incident/${token}/next`, { method: 'POST', body: {} });
         renderPage();
-      } catch (err) { toast(err.message, 'error'); event.currentTarget.disabled = false; }
+      } catch (err) {
+        token = null; page = null;
+        host.innerHTML = '<div class="danger-box">Could not load the next page. Search again before making changes; the page may have advanced.</div>';
+        toast(err.message, 'error');
+      }
     });
     $('#incident-preview').addEventListener('click', async (event) => {
       const indexes = $$('.incident-select:checked', host).map((el) => Number(el.value));
@@ -692,6 +779,7 @@ async function renderIncident() {
               try {
                 const outcome = await api(`/api/groups/${groupId}/incident/${token}/execute`, { method: 'POST', body: { previewId: preview.previewId, confirmation } });
                 closeModal();
+                loadHistory();
                 const succeeded = new Set(outcome.results.filter((r) => r.status === 'success').map((r) => r.targetId));
                 page.entries.forEach((e) => { if (succeeded.has(e.targetId)) e.processed = true; });
                 renderPage();
@@ -706,12 +794,17 @@ async function renderIncident() {
   }
   $('#incident-search').addEventListener('submit', async (event) => {
     event.preventDefault();
-    const from = new Date($('#incident-from').value), to = new Date($('#incident-to').value);
-    if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) return toast('Choose valid dates', 'error');
+    const from = parseLocalDateTime(fromInput.value), to = parseLocalDateTime(toInput.value);
+    if (!from || !to || from > to) return toast('Choose a valid start and end time', 'error');
+    const actorId = Number(actorInput.value);
     const btn = $('#incident-search button[type="submit"]');
     btn.disabled = true;
+    token = null; page = null;
+    $('#incident-page').innerHTML = '';
+    $('#incident-results').innerHTML = '';
     try {
-      const res = await api(`/api/groups/${groupId}/incident/search`, { method: 'POST', body: { actorId: Number($('#incident-actor').value), since: from.toISOString(), until: to.toISOString() } });
+      await saveDraft();
+      const res = await api(`/api/groups/${groupId}/incident/search`, { method: 'POST', body: { actorId, since: from.toISOString(), until: new Date(to.getTime() + 59_999).toISOString() } });
       token = res.token; roles = res.roles; page = res;
       $('#incident-results').innerHTML = '';
       renderPage();
@@ -1343,6 +1436,7 @@ async function renderSettings() {
 
       <div class="card">
         <h3>Change password</h3>
+        ${settings.passwordFromEnvironment ? '<div class="warn-box">ADMIN_PASSWORD is set in the server environment. It overrides dashboard password changes when the bot restarts. Update the environment or .env to change it permanently.</div>' : ''}
         <div class="grid grid-3" style="margin-top:12px">
           <div class="field"><label>Current</label><input id="pw-current" type="password" /></div>
           <div class="field"><label>New</label><input id="pw-new" type="password" /></div>
@@ -1355,7 +1449,7 @@ async function renderSettings() {
         group
           ? `<div class="card">
         <h3>Danger zone</h3>
-        <p class="muted small">Removing a group deletes its cached audit log, members and recovery queue.</p>
+        <p class="muted small">Removing a group deletes its cached audit log, saved incident history, search settings, members and recovery queue.</p>
         <button class="btn btn-danger" id="s-delete" style="margin-top:10px">Remove group ${group.id}</button>
       </div>`
           : ''

@@ -55,6 +55,7 @@ export function createApp({ dbFile = config.dbFile } = {}) {
   // Static dashboard + SPA fallback.
   app.get('/', async (ctx) => serveFile(ctx, 'index.html'));
   app.get('/app.js', async (ctx) => serveFile(ctx, 'app.js'));
+  app.get('/incidentTime.js', async (ctx) => serveFile(ctx, 'incidentTime.js'));
   app.get('/styles.css', async (ctx) => serveFile(ctx, 'styles.css'));
   app.get('/favicon.svg', async (ctx) => serveFile(ctx, 'favicon.svg'));
   app.get('*', async (ctx) => {
@@ -114,7 +115,8 @@ export function startServer({ port = config.port, host = config.host, dbFile } =
     }
   });
 
-  monitor.start(config.pollIntervalSeconds);
+  const savedPollInterval = Number(store.getSetting('monitor.poll_interval_seconds'));
+  monitor.start(Number.isFinite(savedPollInterval) && savedPollInterval >= 10 ? savedPollInterval : config.pollIntervalSeconds);
   joinGate.start();
 
   return new Promise((resolve) => {

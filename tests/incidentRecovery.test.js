@@ -101,3 +101,83 @@ test('legacy role set audit keys are parsed', () => {
   const e = normalizeAuditEntry({ actor: { user: {userId: 10} }, actionType: 'ChangeRank', description: { TargetId: 1, OldRoleSetId: 3, OldRoleSetName: 'Staff', NewRoleSetId: 2, NewRoleSetName: 'Member' }, created: since });
   assert.equal(e.oldRoleId, 3); assert.equal(e.oldRoleName, 'Staff'); assert.equal(e.newRoleId, 2);
 });
+
+test('fetched pages are durably archived without becoming live monitor actions', async () => {
+  mock.state.auditEntries = Array.from({ length: 101 }, (_, i) => entry(2000 + i, i));
+  const liveCount = app.store.listActions(555, { limit: 1 }).total;
+  const start = await (await call(`${root}/search`, { actorId: 10, since, until })).json();
+  await call(`${root}/${start.token}/next`, {});
+  const get = (url, auth = cookie) => fetch(`${origin}${url}`, { headers: auth ? { Cookie: auth } : {} });
+  assert.equal((await get(`${root}/archive`, null)).status, 401);
+  const first = await (await get(`${root}/archive?limit=50&offset=0`)).json();
+  assert.ok(first.total >= 101);
+  assert.equal(first.rows.length, 50);
+  assert.equal(first.rows[0].actor_id, 10);
+  assert.ok(first.rows[0].details);
+  const total = first.total;
+  await call(`${root}/search`, { actorId: 10, since, until });
+  assert.equal((await (await get(`${root}/archive?limit=1`)).json()).total, total, 're-fetching does not duplicate entries');
+  assert.equal(app.store.listActions(555, { limit: 1 }).total, liveCount, 'historical reads never enter live actions');
+  const { Store } = await import('../src/db.js');
+  const reopened = new Store(path.join(tmp, 'db.sqlite'));
+  assert.equal(reopened.listIncidentArchive(555, { limit: 1 }).total, total, 'archive survives opening the database again');
+  reopened.close();
+});
+
+test('drafts and recovery results persist per group and require authentication', async () => {
+  const draftUrl = `${origin}${root}/draft`;
+  const draft = { actorId: '2526943430', since, until, roleId: '3' };
+  let res = await fetch(draftUrl, { method: 'PUT', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(draft) });
+  assert.equal(res.status, 401);
+  res = await fetch(draftUrl, { method: 'PUT', headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: 'https://evil.example' }, body: JSON.stringify(draft) });
+  assert.equal(res.status, 403);
+  res = await fetch(draftUrl, { method: 'PUT', headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify(draft) });
+  assert.equal(res.status, 200);
+  assert.deepEqual(await res.json(), draft);
+  const reopened = new (await import('../src/db.js')).Store(path.join(tmp, 'db.sqlite'));
+  assert.deepEqual(JSON.parse(reopened.getSetting('incident.draft.555')), draft);
+  reopened.close();
+  assert.deepEqual(await (await fetch(draftUrl, { headers: { Cookie: cookie } })).json(), draft);
+  res = await fetch(draftUrl, { method: 'PUT', headers: { 'Content-Type': 'application/json', Cookie: cookie }, body: JSON.stringify({ ...draft, since: 'not a date' }) });
+  assert.equal(res.status, 400);
+  assert.deepEqual(await (await fetch(draftUrl, { headers: { Cookie: cookie } })).json(), draft, 'invalid saves do not overwrite the draft');
+  const history = await (await fetch(`${origin}${root}/history`, { headers: { Cookie: cookie } })).json();
+  assert.ok(history.rows.some((row) => row.kind === 'incident-role-assignment' && row.status === 'success'));
+  assert.ok(history.rows.every((row) => row.group_id === 555 && row.kind === 'incident-role-assignment'));
+});
+
+test('deleting a group removes its recovery archive and draft only', () => {
+  app.store.upsertGroup({ id: 777, name: 'Temporary' });
+  app.store.setSetting('incident.draft.777', JSON.stringify({ actorId: '10' }));
+  app.store.archiveIncidentActions(777, [normalizeAuditEntry(entry(1, 1))]);
+  assert.equal(app.store.listIncidentArchive(777).total, 1);
+  app.store.deleteGroup(777);
+  assert.equal(app.store.getSetting('incident.draft.777'), null);
+  assert.equal(app.store.listIncidentArchive(777).total, 0);
+  assert.ok(app.store.listIncidentArchive(555).total > 0);
+});
+
+test('saved recovery data survives an application restart while previews expire', async () => {
+  mock.state.auditEntries = [entry(1, 0)];
+  const before = await (await call(`${root}/search`, { actorId: 10, since, until })).json();
+  const oldToken = before.token;
+  const archived = app.store.listIncidentArchive(555).total;
+  app.store.upsertGroup({ id: 555, enabled: false });
+  const interval = await call('/api/settings/poll-interval', { seconds: 42 });
+  assert.equal(interval.status, 200);
+  assert.equal(app.store.getSetting('monitor.poll_interval_seconds'), '42');
+  app.monitor.stop(); app.joinGate.stop();
+  await new Promise((resolve) => app.server.close(resolve));
+  app.store.close();
+  app = await startServer({ port: 0, host: '127.0.0.1', dbFile: path.join(tmp, 'db.sqlite') });
+  origin = `http://127.0.0.1:${app.port}`;
+  assert.equal(app.monitor.pollIntervalMs, 42000, 'dashboard poll interval survives restart');
+  const login = await fetch(`${origin}/api/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'admin', password: 'recovery-test' }) });
+  cookie = login.headers.get('set-cookie').split(';')[0];
+  const saved = await (await fetch(`${origin}${root}/draft`, { headers: { Cookie: cookie } })).json();
+  assert.equal(saved.actorId, '2526943430');
+  assert.equal((await (await fetch(`${origin}${root}/archive?limit=1`, { headers: { Cookie: cookie } })).json()).total, archived);
+  const history = await (await fetch(`${origin}${root}/history`, { headers: { Cookie: cookie } })).json();
+  assert.ok(history.rows.some((r) => r.status === 'success'));
+  assert.equal((await call(`${root}/${oldToken}/preview`, { roleId: 3, indexes: [0] })).status, 404);
+});

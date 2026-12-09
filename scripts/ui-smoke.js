@@ -119,6 +119,29 @@ for (const page of pages) {
   } else {
     console.log(`ok   ${page.padEnd(12)} ${String(html.length).padStart(5)} chars`);
   }
+  if (page === 'incident' && html.includes('incident-to-now')) {
+    const groups = await (await globalThis.fetch('/api/groups')).json();
+    const groupId = groups[0]?.id;
+    const actor = document.querySelector('#incident-actor');
+    const from = document.querySelector('#incident-from');
+    const to = document.querySelector('#incident-to');
+    document.querySelector('#incident-day').dispatch('click');
+    document.querySelector('#incident-to-now').dispatch('click');
+    actor.value = '123456';
+    actor.dispatch('input');
+    await new Promise((r) => setTimeout(r, 400));
+    const saved = await (await globalThis.fetch(`/api/groups/${groupId}/incident/draft`)).json();
+    if (!from.value || !to.value || saved?.actorId !== '123456' || !saved?.since || !saved?.until) {
+      failures++;
+      console.error('FAIL incident quick ranges or draft save');
+    } else console.log('ok   incident quick range and draft save');
+    win.fire();
+    await new Promise((r) => setTimeout(r, 400));
+    if (document.querySelector('#incident-actor').value !== '123456') {
+      failures++;
+      console.error('FAIL incident draft reload');
+    } else console.log('ok   incident draft reload');
+  }
 }
 console.log(failures ? `\n${failures} view(s) failed` : '\nAll views rendered');
 process.exit(failures ? 1 : 0);
