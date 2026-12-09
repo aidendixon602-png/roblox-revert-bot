@@ -1,8 +1,9 @@
 // Background poller: pulls audit logs, detects abuse, optionally reverts, and
 // raises alerts. Runs one pass per group on an interval.
-import { GroupApi } from './roblox/client.js';
+import { GroupApi, JOIN_AUDIT_TYPES } from './roblox/client.js';
 import { evaluateCluster, evaluateEntry, evaluateStorm, rolesByRankMap, SEVERITY } from './detector.js';
 import { RevertEngine } from './revert.js';
+import { joinGateConfigOf } from './joinGateConfig.js';
 import { maybeNotify } from './notify.js';
 import { logger } from './logger.js';
 
@@ -82,6 +83,20 @@ export class Monitor {
       this.store.updateGroupState(group.id, { lastError: err.message, lastPolledAt: new Date().toISOString() });
       throw err;
     }
+
+    // Roblox omits JoinGroup / LeaveGroup from unfiltered audit pages, so join
+    // activity has to be pulled with an explicit actionType or the join-wave
+    // heuristic can never see anything. Failures here are non-fatal.
+    const joinEntries = [];
+    for (const actionType of JOIN_AUDIT_TYPES) {
+      try {
+        const joinPage = await api.fetchAuditLog({ limit: 50, actionType, sortOrder: 'Desc' });
+        joinEntries.push(...joinPage.entries);
+      } catch (err) {
+        logger.debug(`Group ${group.id}: ${actionType} audit page unavailable (${err.message})`);
+      }
+    }
+    page.entries.push(...joinEntries);
 
     const hydrated = this.store.getGroup(group.id);
     const newEntries = [];

@@ -222,6 +222,7 @@ const ROUTES = {
   ranking: { title: 'Ranking', sub: 'Bulk rank and kick tools', render: renderRanking },
   alerts: { title: 'Alerts', sub: 'Raid and abuse detections', render: renderAlerts },
   protection: { title: 'Protection', sub: 'Detection thresholds and automation', render: renderProtection },
+  joingate: { title: 'Join gate', sub: 'Preventive screening for new members', render: renderJoinGate },
   settings: { title: 'Settings', sub: 'Credentials, API token and maintenance', render: renderSettings },
 };
 
@@ -946,6 +947,144 @@ async function renderProtection() {
 
 function numField(name, label, value) {
   return `<div class="field"><label>${esc(label)}</label><input name="${name}" type="number" min="0" value="${esc(value)}" /></div>`;
+}
+
+// ---------------------------------------------------------------------------
+// Join gate
+// ---------------------------------------------------------------------------
+async function renderJoinGate() {
+  if (!state.groupId) return needGroup();
+  const view = $('#view');
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading…</div>';
+  const data = await api(`/api/groups/${state.groupId}/join-gate`);
+  const g = data.config;
+
+  view.innerHTML = `
+    ${
+      !g.enabled
+        ? `<div class="warn-box" style="margin-bottom:16px">
+            The join gate is <b>off</b>. It is the only feature here that acts before damage happens —
+            it screens new members against rules and removes the ones that fail.
+          </div>`
+        : g.dryRun
+          ? `<div class="warn-box" style="margin-bottom:16px">
+              <b>Dry run is on.</b> The gate logs who it <i>would</i> remove without kicking anyone. Turn dry run off once the rules look right.
+            </div>`
+          : `<div class="danger-box" style="margin-bottom:16px">
+              <b>Live.</b> Accounts that fail these rules are kicked from the group immediately.
+            </div>`
+    }
+
+    <form id="gate-form" class="stack" style="max-width:820px">
+      <div class="card">
+        <h3>Gate status</h3>
+        <label class="switch" style="margin-top:10px">
+          <input type="checkbox" name="enabled" ${g.enabled ? 'checked' : ''} /><span class="track"></span>
+          Enable the join gate
+        </label>
+        <label class="switch" style="margin-top:12px">
+          <input type="checkbox" name="dryRun" ${g.dryRun ? 'checked' : ''} /><span class="track"></span>
+          Dry run (log only, never kick)
+        </label>
+      </div>
+
+      <div class="card">
+        <h3>Rules</h3>
+        <p class="muted small">An account is removed if it fails any enabled rule.</p>
+        <div class="grid grid-2" style="margin-top:12px">
+          <div class="field">
+            <label>Minimum account age (days)</label>
+            <input name="minAccountAgeDays" type="number" min="0" value="${esc(g.minAccountAgeDays)}" />
+            <span class="hint">0 disables this rule. 7–14 is typical for raid-prone groups.</span>
+          </div>
+          <div class="field">
+            <label>Ignore anyone at or above this rank</label>
+            <input name="protectedRank" type="number" min="0" max="255" value="${esc(g.protectedRank)}" />
+            <span class="hint">Staff who join at a high rank are never gated.</span>
+          </div>
+          <div class="field">
+            <label>Look-back window (minutes)</label>
+            <input name="windowMinutes" type="number" min="1" value="${esc(g.windowMinutes)}" />
+            <span class="hint">How far back to scan for new joins each pass.</span>
+          </div>
+        </div>
+        <label class="switch" style="margin-top:14px">
+          <input type="checkbox" name="requireJoinRequest" ${g.requireJoinRequest ? 'checked' : ''} /><span class="track"></span>
+          Require an approved join request
+        </label>
+        <p class="muted small" style="margin:6px 0 0 48px">
+          Removes accounts that joined without an approved request — the usual raid entry path.
+          Costs one request per pending application, so it is slower on busy groups.
+        </p>
+        <label class="switch" style="margin-top:12px">
+          <input type="checkbox" name="flagBanned" ${g.flagBanned ? 'checked' : ''} /><span class="track"></span>
+          Remove moderated / banned accounts
+        </label>
+      </div>
+
+      <div class="row">
+        <button class="btn btn-primary" type="submit">Save gate settings</button>
+        <button class="btn" type="button" id="gate-run">Run a pass now</button>
+        <span id="gate-saved" class="muted small"></span>
+      </div>
+    </form>
+
+    <div class="card" style="margin-top:16px;max-width:820px">
+      <div class="row-between">
+        <h3>Recent gate activity</h3>
+        <span class="muted small">${
+          data.lastResult
+            ? `last pass ${timeAgo(data.lastResult.at)} · ${data.lastResult.checked} checked, ${data.lastResult.kicked} kicked`
+            : 'no passes yet'
+        }</span>
+      </div>
+      <div class="stack" style="margin-top:12px;gap:8px">
+        ${
+          data.recent.length
+            ? data.recent
+                .map(
+                  (a) => `<div class="alert-item ${esc(a.severity)}">
+                    <div class="bar"></div>
+                    <div><h4>${esc(a.title)}</h4><p>${esc(a.detail ?? '')}</p></div>
+                    <div class="when">${timeAgo(a.created_at)}</div>
+                  </div>`,
+                )
+                .join('')
+            : '<div class="empty">Nothing yet. The gate records every decision it makes here.</div>'
+        }
+      </div>
+    </div>
+  `;
+
+  $('#gate-form').addEventListener('submit', async (e) => {
+    e.preventDefault();
+    const form = e.target;
+    const joinGate = {
+      enabled: form.enabled.checked,
+      dryRun: form.dryRun.checked,
+      requireJoinRequest: form.requireJoinRequest.checked,
+      flagBanned: form.flagBanned.checked,
+      minAccountAgeDays: Number(form.minAccountAgeDays.value) || 0,
+      protectedRank: Number(form.protectedRank.value) || 0,
+      windowMinutes: Number(form.windowMinutes.value) || 15,
+    };
+    try {
+      await api(`/api/groups/${state.groupId}`, { method: 'PATCH', body: { policy: { joinGate } } });
+      toast('Join gate settings saved', 'success');
+      renderJoinGate();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
+
+  $('#gate-run').addEventListener('click', async () => {
+    try {
+      await api(`/api/groups/${state.groupId}/join-gate/run`, { method: 'POST', body: {} });
+      toast('Gate pass queued — check back in a few seconds', 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------

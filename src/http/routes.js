@@ -18,10 +18,11 @@ import { RevertEngine } from '../revert.js';
 import { maybeNotify } from '../notify.js';
 import { toCsv, parseDuration, safeJsonParse } from '../util.js';
 import { logger } from '../logger.js';
+import { joinGateConfigOf } from '../joinGateConfig.js';
 
 const RANK_ACTIONS = ['ChangeRank', 'RemoveMember', 'BanMember', 'AcceptJoinRequest', 'DeclineJoinRequest', 'JoinGroup', 'LeaveGroup', 'BanMember', 'UnbanMember'];
 
-export function buildRoutes({ store, monitor, config }) {
+export function buildRoutes({ store, monitor, joinGate, config }) {
   const r = new Router();
   const reverter = new RevertEngine({ store, logger });
 
@@ -427,6 +428,22 @@ export function buildRoutes({ store, monitor, config }) {
     sendJson(ctx.res, 200, { results });
   });
 
+  // ---- join gate ----
+  r.get('/api/groups/:id/join-gate', requireAuth, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    sendJson(ctx.res, 200, {
+      config: joinGateConfigOf(group.policy),
+      lastResult: joinGate?.lastResults.get(group.id) ?? null,
+      recent: store.listAlerts({ groupId: group.id, limit: 25 }).filter((a) => String(a.kind).startsWith('join-gate')),
+    });
+  });
+
+  r.post('/api/groups/:id/join-gate/run', requireAuth, csrfGuard, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    joinGate?.runNow(group.id);
+    sendJson(ctx.res, 202, { ok: true, message: 'Join gate pass queued' });
+  });
+
   // ---- alerts ----
   r.get('/api/alerts', requireAuth, async (ctx) => {
     sendJson(
@@ -568,6 +585,19 @@ function sanitizePolicy(input) {
   }
   for (const key of ['autoRevertRanks', 'autoRevertKicks', 'rejoinKicked', 'notifyWebhook', 'dryRun']) {
     if (input[key] !== undefined) policy[key] = Boolean(input[key]);
+  }
+  if (input.joinGate !== undefined) {
+    const gate = {};
+    const gateNumbers = ['minAccountAgeDays', 'windowMinutes', 'protectedRank'];
+    for (const key of gateNumbers) {
+      if (input.joinGate[key] !== undefined && Number.isFinite(Number(input.joinGate[key]))) {
+        gate[key] = Math.max(0, Number(input.joinGate[key]));
+      }
+    }
+    for (const key of ['enabled', 'requireJoinRequest', 'flagBanned', 'dryRun']) {
+      if (input.joinGate[key] !== undefined) gate[key] = Boolean(input.joinGate[key]);
+    }
+    policy.joinGate = gate;
   }
   for (const key of ['trustedActorIds', 'watchTargetIds']) {
     if (input[key] !== undefined) {

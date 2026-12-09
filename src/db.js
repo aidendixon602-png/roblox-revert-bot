@@ -4,6 +4,7 @@ import { DatabaseSync } from 'node:sqlite';
 import fs from 'node:fs';
 import path from 'node:path';
 import { nowIso, safeJsonParse } from './util.js';
+import { DEFAULT_JOIN_GATE } from './joinGateConfig.js';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS settings (
@@ -135,6 +136,8 @@ export const DEFAULT_POLICY = {
   rejoinKicked: false, // requires a .ROBLOSECURITY cookie on the group
   notifyWebhook: true,
   dryRun: false,
+  // Preventive join gate (see src/joinGateConfig.js). Disabled + dry-run by default.
+  joinGate: { ...DEFAULT_JOIN_GATE },
 };
 
 export class Store {
