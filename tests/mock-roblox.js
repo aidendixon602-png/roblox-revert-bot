@@ -117,12 +117,23 @@ export function createMockRoblox({ groupId = 555 } = {}) {
     }
 
     // --- thumbnails / users ---
+    if (url.pathname === '/v1/users' && req.method === 'POST') {
+      const body = await readBody(req);
+      return json(200, {
+        data: (body.userIds ?? []).map((id) => ({
+          id: Number(id),
+          name: `User${id}`,
+          displayName: `User${id}`,
+          created: state.userCreated?.(Number(id)) ?? '2020-01-01T00:00:00Z',
+        })),
+      });
+    }
     if (url.pathname === '/v1/users/avatar-headshot') return json(200, { data: [] });
     if (url.pathname === '/v1/groups/icons') return json(200, { data: [{ targetId: groupId, imageUrl: 'https://example.test/icon.png' }] });
     const userMatch = /^\/v1\/users\/(\d+)$/.exec(url.pathname);
     if (userMatch) {
       const id = Number(userMatch[1]);
-      return json(200, { id, name: `User${id}`, displayName: `User${id}` });
+      return json(200, { id, name: `User${id}`, displayName: `User${id}`, created: state.userCreated?.(id) ?? '2020-01-01T00:00:00Z' });
     }
     if (url.pathname === '/v1/usernames/users') {
       const body = await readBody(req);

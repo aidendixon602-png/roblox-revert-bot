@@ -1,0 +1,10 @@
+.git
+node_modules
+data
+*.log
+.env
+.env.*
+!.env.example
+tests
+docs
+.playwright-cli

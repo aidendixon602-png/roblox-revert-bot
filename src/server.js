@@ -6,9 +6,11 @@ import { fileURLToPath } from 'node:url';
 import { config } from './config.js';
 import { Store } from './db.js';
 import { Monitor } from './monitor.js';
+import { JoinGateHost } from './joinGateHost.js';
 import { buildRoutes } from './http/routes.js';
 import { Router, HttpError, sendJson, sendText } from './http/router.js';
-import { ensureAdminCredentials, getSession } from './http/auth.js';
+import { ensureAdminCredentials } from './http/auth.js';
+import { maybeNotify } from './notify.js';
 import { logger } from './logger.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -29,7 +31,13 @@ export function createApp({ dbFile = config.dbFile } = {}) {
   const store = new Store(dbFile);
   ensureAdminCredentials(store);
   const monitor = new Monitor({ store });
-  const api = buildRoutes({ store, monitor, config });
+  const joinGate = new JoinGateHost({
+    store,
+    onAlert: ({ group, alert }) => {
+      maybeNotify({ group, alert, logger }).catch(() => {});
+    },
+  });
+  const api = buildRoutes({ store, monitor, joinGate, config });
   const app = new Router();
 
   app.use(async (ctx, next) => {
@@ -58,7 +66,7 @@ export function createApp({ dbFile = config.dbFile } = {}) {
     return serveFile(ctx, 'index.html');
   });
 
-  return { store, monitor, app, config };
+  return { store, monitor, joinGate, app, config };
 }
 
 async function serveFile(ctx, rel) {
@@ -78,7 +86,7 @@ async function serveFile(ctx, rel) {
 }
 
 export function startServer({ port = config.port, host = config.host, dbFile } = {}) {
-  const { store, monitor, app } = createApp({ dbFile });
+  const { store, monitor, joinGate, app } = createApp({ dbFile });
 
   const server = http.createServer(async (req, res) => {
     const started = Date.now();
@@ -107,13 +115,14 @@ export function startServer({ port = config.port, host = config.host, dbFile } =
   });
 
   monitor.start(config.pollIntervalSeconds);
+  joinGate.start();
 
   return new Promise((resolve) => {
     server.listen(port, host, () => {
       const addr = server.address();
       logger.info(`Revert Bot dashboard listening on http://${host}:${addr.port}`);
       if (config.demo) logger.info('Running with DEMO=1 (no live Roblox credentials required).');
-      resolve({ server, store, monitor, port: addr.port });
+      resolve({ server, store, monitor, joinGate, port: addr.port });
     });
   });
 }
@@ -121,10 +130,11 @@ export function startServer({ port = config.port, host = config.host, dbFile } =
 // Only auto-start when executed directly (tests import startServer instead).
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  startServer().then(({ store, monitor }) => {
+  startServer().then(({ store, monitor, joinGate }) => {
     const shutdown = async (signal) => {
       logger.info(`${signal} received, shutting down`);
       monitor.stop();
+      joinGate.stop();
       store.close();
       process.exit(0);
     };

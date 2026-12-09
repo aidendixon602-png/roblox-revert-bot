@@ -488,6 +488,13 @@ export class GroupApi {
   }
 }
 
+/**
+ * Roblox only includes JoinGroup / LeaveGroup entries when the action type is
+ * requested explicitly — an unfiltered page silently omits them. The monitor
+ * uses this to keep join-wave detection honest.
+ */
+export const JOIN_AUDIT_TYPES = ['JoinGroup', 'AcceptJoinRequest'];
+
 function toAuditPage(data) {
   return {
     entries: (data?.data ?? []).map(normalizeAuditEntry),
@@ -510,6 +517,19 @@ export async function lookupUsersByNames(names) {
 
 export async function getUserById(userId) {
   return request(`${config.baseUrls.users}/v1/users/${Number(userId)}`);
+}
+
+/** Batch lookup, up to 100 ids. Returns a Map keyed by userId. */
+export async function getUsersByIds(userIds) {
+  const ids = [...new Set(userIds.filter((id) => Number.isInteger(Number(id)) && Number(id) > 0).map(Number))].slice(0, 100);
+  if (!ids.length) return new Map();
+  const data = await request(`${config.baseUrls.users}/v1/users`, {
+    method: 'POST',
+    body: { userIds: ids, excludeBannedUsers: false },
+  });
+  const map = new Map();
+  for (const user of data?.data ?? []) map.set(user.id, user);
+  return map;
 }
 
 export async function getUserThumbnails(userIds, size = '150x150') {

@@ -28,6 +28,7 @@ run yourself.
 | Feature | Detail |
 | --- | --- |
 | **Raid detection** | Mass ranks, mass kicks, join waves, single-action rank jumps, ranks above a protection ceiling, coordinated multi-actor attacks, and activity storms. |
+| **Join gate** | *Preventive:* screens new members against account-age / approved-request rules and removes the ones that fail, before they can act. |
 | **Audit log viewer** | Every action Roblox records, searchable and filterable, with one-click revert. CSV export. |
 | **Revert engine** | Restores the previous role from an audited `ChangeRank`. Restores kicked members via the recovery queue (Roblox has no un-kick API — see below). |
 | **Panic button** | Reverts *everything* in the last N minutes that wasn't done by a trusted actor. |
@@ -107,6 +108,34 @@ never modified by automation.
 
 Thresholds, trusted actors, and the watch list live under **Protection** in the dashboard.
 
+## Join gate (preventive)
+
+Detection is reactive — it reads the audit log after a change lands. The join gate is the
+opposite: it screens accounts at the door.
+
+Each pass it looks at recently accepted members and removes anyone who fails an enabled rule:
+
+| Rule | Default | Notes |
+| --- | --- | --- |
+| Minimum account age | off (0 days) | 7–14 days is the usual anti-raid setting |
+| Require an approved join request | off | Kicks accounts that appeared without a request |
+| Remove moderated/banned accounts | off | Uses Roblox's `isBanned` flag |
+| Ignore anyone at or above rank | 80 | Staff who join high are never gated |
+
+It is **disabled and in dry-run by default** — dry run logs exactly who it *would* remove so you
+can watch it for a week before letting it kick anyone. Owned by the dashboard's **Join gate** tab.
+
+Two design notes:
+
+- Passes run in a **worker thread** per group. Verifying "did this account have an approved
+  request?" costs one request per pending application, and a raid with hundreds of applications
+  would otherwise stall the poller. Workers never receive credentials — the main process does
+  the writes, so the API key and cookie stay in one place.
+- If the join-request list comes back empty or unreadable, the gate **skips** rather than treating
+  every join as unapproved. A false positive here would mean mass-kicking real members.
+
+The gate needs a cookie to kick (same limitation as the rest of the bot).
+
 ## Reverting a raid
 
 1. **Audit log** → filter by the attacker's user id, or click `flagged`.
@@ -161,12 +190,36 @@ All settings are environment variables (or `.env`):
 - The dashboard has no third-party scripts, CDNs, or fonts. It is fully self-contained.
 - Run behind HTTPS (a reverse proxy) if exposed to the internet, and set `COOKIE_SECURE=1`.
 
+## Deployment
+
+### Docker
+
+```bash
+cp .env.example .env      # at minimum, set ADMIN_PASSWORD
+docker compose up -d --build
+```
+
+The container runs as a non-root user with a read-only root filesystem, and the SQLite database
+lives in a named volume. Port 8080 is bound to `127.0.0.1` — front it with a reverse proxy.
+
+### systemd + nginx
+
+```bash
+sudo cp deploy/nginx.conf /etc/nginx/sites-available/revert-bot
+sudo ln -s /etc/nginx/sites-available/revert-bot /etc/nginx/sites-enabled/
+sudo certbot --nginx -d bot.example.com
+```
+
+Then set `COOKIE_SECURE=1` in the app's environment. The supplied nginx config sets a strict
+CSP and proxies to the app on loopback.
+
 ## Development
 
 ```bash
-npm test          # 28 unit + integration tests, no network needed
-node scripts/demo.js   # seed a fake group with a simulated raid
-DEMO=1 npm start       # then sign in and look around
+npm test                          # 50 unit + integration tests, no network needed
+node scripts/demo.js              # seed a fake group with a simulated raid
+DEMO=1 npm start                  # then sign in and look around
+node scripts/ui-smoke.js          # render every view headlessly and check for errors
 ```
 
 The test suite includes a mock Roblox API (`tests/mock-roblox.js`) so the full
@@ -180,6 +233,9 @@ src/
   config.js          env configuration
   db.js              SQLite schema + Store (groups, roles, members, actions, alerts, reverts)
   monitor.js         poll loop, detection dispatch, automated remediation
+  joinGateWorker.js  worker-thread join gate pass
+  joinGateHost.js    worker lifecycle + credential-free message bus
+  joinGateConfig.js  join gate defaults
   detector.js        raid/abuse heuristics
   revert.js          revert engine + recovery queue
   notify.js          webhook notifications
@@ -188,12 +244,15 @@ src/
   http/auth.js       sessions, CSRF, bot tokens
   http/routes.js     REST API
 public/              dashboard (vanilla JS, no build step)
+deploy/              nginx sample config
+scripts/             demo seeder, headless UI smoke test
 tests/               node:test suites + mock Roblox
 ```
 
 ## Limitations
 
-- Roblox provides no Open Cloud endpoint for kicking or un-kicking; those paths need a cookie.
+- Roblox provides no Open Cloud endpoint for kicking or un-kicking; those paths (and the join
+  gate) need a cookie.
 - The audit log only goes back so far, and the API page size caps at 500. The bot stores what it
   sees, so history before you installed it is limited to what Roblox still returns.
 - Open Cloud ranking rejects writes above the API key owner's own rank.
