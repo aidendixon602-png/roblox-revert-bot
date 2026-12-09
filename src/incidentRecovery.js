@@ -46,6 +46,8 @@ export class IncidentRecovery {
         const actualTime = Date.parse(e.raw?.created ?? e.raw?.Created ?? e.raw?.createdAt);
         return e.actorId === s.actorId && Number.isFinite(actualTime) && actualTime >= s.from && actualTime <= s.to;
       });
+      // Persist only the matched entries. They are read-only history, not actions to execute.
+      this.store.archiveIncidentActions(group.id, s.entries);
       s.cursor = page.next;
       s.preview = null;
       s.expires = Date.now() + TTL;
