@@ -1,0 +1,25 @@
+{
+  "name": "roblox-revert-bot",
+  "version": "1.0.0",
+  "description": "Self-hosted Roblox group security bot: raid detection, audit-log revert, re-ranking and a web dashboard.",
+  "type": "module",
+  "main": "src/server.js",
+  "engines": {
+    "node": ">=22.5"
+  },
+  "scripts": {
+    "start": "node src/server.js",
+    "dev": "node --watch src/server.js",
+    "test": "node --test tests/",
+    "demo": "node scripts/demo.js"
+  },
+  "keywords": [
+    "roblox",
+    "group",
+    "raid",
+    "audit-log",
+    "moderation"
+  ],
+  "license": "MIT",
+  "dependencies": {}
+}

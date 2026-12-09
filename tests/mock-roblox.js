@@ -1,0 +1,167 @@
+// A fake Roblox API used by the integration tests. Implements just enough of
+// the groups/audit-log/membership surface to exercise the monitor end to end.
+import http from 'node:http';
+
+export const ROLES = [
+  { id: 1, name: 'Guest', rank: 1, memberCount: 10 },
+  { id: 2, name: 'Member', rank: 5, memberCount: 10 },
+  { id: 3, name: 'Staff', rank: 80, memberCount: 3 },
+  { id: 4, name: 'Admin', rank: 180, memberCount: 2 },
+  { id: 5, name: 'Co-Owner', rank: 240, memberCount: 1 },
+  { id: 6, name: 'Owner', rank: 255, memberCount: 1 },
+];
+
+export function createMockRoblox({ groupId = 555 } = {}) {
+  const state = {
+    auditEntries: [],
+    rankCalls: [],
+    kickCalls: [],
+    members: new Map([
+      [1, { userId: 1, roleId: 2 }],
+      [2, { userId: 2, roleId: 3 }],
+      [10, { userId: 10, roleId: 4 }],
+    ]),
+  };
+
+  const server = http.createServer(async (req, res) => {
+    const url = new URL(req.url, 'http://localhost');
+    const json = (status, data) => {
+      res.writeHead(status, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify(data));
+    };
+
+    // --- public group info ---
+    if (url.pathname === `/v1/groups/${groupId}` && req.method === 'GET') {
+      return json(200, { id: groupId, name: 'Mock Group', owner: { userId: 1, username: 'Owner' }, memberCount: 20 });
+    }
+
+    // --- roles ---
+    if (url.pathname === `/v1/groups/${groupId}/roles`) {
+      return json(200, { roles: ROLES });
+    }
+    if (url.pathname === `/cloud/v2/groups/${groupId}/roles`) {
+      return json(200, {
+        groupRoles: ROLES.map((r) => ({
+          id: String(r.id),
+          displayName: r.name,
+          rank: r.rank,
+          memberCount: r.memberCount,
+          path: `groups/${groupId}/roles/${r.id}`,
+        })),
+      });
+    }
+
+    // --- audit log (Open Cloud path) ---
+    if (url.pathname === `/legacy-groups/v1/groups/${groupId}/audit-log`) {
+      if (!req.headers['x-api-key']) return json(401, { code: 'UNAUTHENTICATED', message: 'api key required' });
+      const limit = Number(url.searchParams.get('limit') ?? 100);
+      return json(200, {
+        data: state.auditEntries.slice(0, limit),
+        nextPageCursor: null,
+        previousPageCursor: null,
+      });
+    }
+
+    // --- memberships (Open Cloud) ---
+    if (url.pathname === `/cloud/v2/groups/${groupId}/memberships` && req.method === 'GET') {
+      const groupMemberships = [...state.members.values()].map((m) => ({
+        path: `groups/${groupId}/memberships/${m.userId}`,
+        user: `users/${m.userId}`,
+      }));
+      return json(200, { groupMemberships, nextPageToken: null });
+    }
+
+    // --- rank via Open Cloud PATCH ---
+    const membershipMatch = new RegExp(`^/cloud/v2/groups/${groupId}/memberships/(\\d+)$`).exec(url.pathname);
+    if (membershipMatch && req.method === 'PATCH') {
+      if (!req.headers['x-api-key']) return json(401, { message: 'api key required' });
+      const userId = Number(membershipMatch[1]);
+      const body = await readBody(req);
+      const roleId = Number(String(body.role ?? '').split('/').pop());
+      state.rankCalls.push({ userId, roleId });
+      if (state.members.has(userId)) state.members.get(userId).roleId = roleId;
+      else state.members.set(userId, { userId, roleId });
+      return json(200, { path: `groups/${groupId}/memberships/${userId}`, role: `groups/${groupId}/roles/${roleId}` });
+    }
+
+    // --- legacy rank via cookie ---
+    const legacyRank = new RegExp(`^/v1/groups/${groupId}/users/(\\d+)$`).exec(url.pathname);
+    if (legacyRank && req.method === 'PATCH') {
+      const body = await readBody(req);
+      state.rankCalls.push({ userId: Number(legacyRank[1]), roleId: Number(body.roleId) });
+      return json(200, {});
+    }
+    if (legacyRank && req.method === 'DELETE') {
+      state.kickCalls.push({ userId: Number(legacyRank[1]) });
+      state.members.delete(Number(legacyRank[1]));
+      return json(200, {});
+    }
+
+    // --- join requests ---
+    if (url.pathname === `/cloud/v2/groups/${groupId}/join-requests`) {
+      return json(200, { groupJoinRequests: [] });
+    }
+    if (url.pathname === `/v1/groups/${groupId}/join-requests/users/10` && req.method === 'POST') {
+      return json(200, {});
+    }
+
+    // --- members list ---
+    if (url.pathname === `/v1/groups/${groupId}/users`) {
+      return json(200, {
+        data: [...state.members.values()].map((m) => ({
+          user: { userId: m.userId, username: `User${m.userId}`, displayName: `User${m.userId}` },
+          role: ROLES.find((r) => r.id === m.roleId),
+        })),
+        nextPageCursor: null,
+      });
+    }
+
+    // --- thumbnails / users ---
+    if (url.pathname === '/v1/users/avatar-headshot') return json(200, { data: [] });
+    if (url.pathname === '/v1/groups/icons') return json(200, { data: [{ targetId: groupId, imageUrl: 'https://example.test/icon.png' }] });
+    const userMatch = /^\/v1\/users\/(\d+)$/.exec(url.pathname);
+    if (userMatch) {
+      const id = Number(userMatch[1]);
+      return json(200, { id, name: `User${id}`, displayName: `User${id}` });
+    }
+    if (url.pathname === '/v1/usernames/users') {
+      const body = await readBody(req);
+      const names = body.usernames ?? [];
+      const known = { Owner: 1, Builderman: 1, User1: 1, User2: 2 };
+      return json(200, {
+        data: names
+          .filter((n) => known[n] !== undefined)
+          .map((n) => ({ id: known[n], name: n, displayName: n, requestedUsername: n })),
+      });
+    }
+
+    json(404, { message: `mock: no route ${req.method} ${url.pathname}` });
+  });
+
+  return {
+    server,
+    state,
+    async listen() {
+      await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve));
+      const { port } = server.address();
+      return `http://127.0.0.1:${port}`;
+    },
+    close() {
+      return new Promise((resolve) => server.close(resolve));
+    },
+  };
+}
+
+function readBody(req) {
+  return new Promise((resolve) => {
+    const chunks = [];
+    req.on('data', (c) => chunks.push(c));
+    req.on('end', () => {
+      try {
+        resolve(chunks.length ? JSON.parse(Buffer.concat(chunks).toString('utf8')) : {});
+      } catch {
+        resolve({});
+      }
+    });
+  });
+}

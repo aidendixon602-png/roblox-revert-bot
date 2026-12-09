@@ -1,0 +1,554 @@
+// Thin, polite HTTP client for Roblox's public + Open Cloud group APIs.
+//
+// Auth modes:
+//   * public      – no credentials, read-only group info/roles/members
+//   * apiKey      – Roblox Open Cloud API key ("x-api-key"), required for
+//                   group writes on apis.roblox.com and the audit log
+//   * cookie      – .ROBLOSECURITY value; only used for endpoints that have
+//                   no Open Cloud equivalent yet (legacy kick, rejoin)
+import { config } from '../config.js';
+import { sleep } from '../util.js';
+
+export class RobloxError extends Error {
+  constructor(message, { status, code, body, url } = {}) {
+    super(message);
+    this.name = 'RobloxError';
+    this.status = status;
+    this.code = code;
+    this.body = body;
+    this.url = url;
+  }
+}
+
+const PER_HOST_GAP_MS = 110;
+const MAX_CONCURRENT = 4;
+
+const hostState = new Map();
+const inflight = new Set();
+
+function throttle(host) {
+  let state = hostState.get(host);
+  if (!state) {
+    state = { nextAt: 0, active: 0, queue: Promise.resolve() };
+    hostState.set(host, state);
+  }
+  return state;
+}
+
+async function acquire(host) {
+  const state = throttle(host);
+  const run = state.queue.then(async () => {
+    while (state.active >= MAX_CONCURRENT) await sleep(25);
+    const wait = state.nextAt - Date.now();
+    if (wait > 0) await sleep(wait);
+    state.nextAt = Date.now() + PER_HOST_GAP_MS;
+    state.active += 1;
+  });
+  state.queue = run.catch(() => {});
+  await run;
+  return () => {
+    state.active -= 1;
+  };
+}
+
+function cookieHeader(cookie) {
+  const value = String(cookie).trim();
+  if (!value) return '';
+  // Accept either the raw token or a full ".ROBLOSECURITY=..." string.
+  return value.startsWith('.ROBLOSECURITY=') ? value : `.ROBLOSECURITY=${value}`;
+}
+
+/**
+ * Perform a Roblox API request with per-host throttling, retries and a
+ * translation of Roblox's error bodies into readable messages.
+ */
+export async function request(url, options = {}) {
+  const { method = 'GET', body, apiKey, cookie, retries = 3, accept = 'application/json' } = options;
+  const host = new URL(url).host;
+  const headers = {
+    Accept: accept,
+    'User-Agent': config.userAgent,
+  };
+  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (apiKey) headers['x-api-key'] = apiKey;
+  if (cookie) headers.Cookie = cookieHeader(cookie);
+
+  let lastError;
+  for (let attempt = 0; attempt <= retries; attempt += 1) {
+    const release = await acquire(host);
+    let response;
+    try {
+      response = await fetch(url, {
+        method,
+        headers,
+        body: body === undefined ? undefined : JSON.stringify(body),
+        signal: AbortSignal.timeout(20_000),
+      });
+    } catch (err) {
+      release();
+      lastError = new RobloxError(`Network error talking to ${host}: ${err.message}`, { url });
+      if (attempt < retries) {
+        await sleep(400 * 2 ** attempt);
+        continue;
+      }
+      throw lastError;
+    }
+    release();
+
+    const text = await response.text();
+    let data = null;
+    try {
+      data = text ? JSON.parse(text) : null;
+    } catch {
+      data = text;
+    }
+
+    if (response.ok) return data;
+
+    const status = response.status;
+    const message = extractRobloxError(data, status);
+
+    // Retryable: rate limits and Roblox 5xx hiccups.
+    const retryable = status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
+    lastError = new RobloxError(message, { status, code: data?.code, body: data, url });
+    if (!retryable || attempt === retries) throw lastError;
+
+    const retryAfter = Number(response.headers.get('retry-after'));
+    const backoff = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 500 * 2 ** attempt;
+    await sleep(Math.min(backoff, 15_000));
+  }
+  throw lastError ?? new RobloxError('Unknown Roblox error', { url });
+}
+
+function extractRobloxError(data, status) {
+  if (typeof data === 'string' && data.trim()) return `${data.trim().slice(0, 300)} (HTTP ${status})`;
+  if (data && typeof data === 'object') {
+    const parts = [data.message, data.error, data.errorMessage, data.details || data.errors?.[0]?.message]
+      .flat()
+      .filter(Boolean);
+    if (parts.length) {
+      const code = data.code !== undefined ? ` [${data.code}]` : '';
+      return `${parts.join(' — ')}${code} (HTTP ${status})`;
+    }
+  }
+  return `Roblox returned HTTP ${status}`;
+}
+
+// ---------------------------------------------------------------------------
+// Audit log parsing
+// ---------------------------------------------------------------------------
+
+const ID_KEYS = ['TargetId', 'UserId', 'TargetUserId', 'MemberId', 'userid'];
+const NAME_KEYS = ['TargetName', 'UserName', 'Username', 'TargetUserName', 'MemberName'];
+const OLD_ROLE_KEYS = ['OldRoleName', 'PreviousRoleName', 'OldRole'];
+const NEW_ROLE_KEYS = ['NewRoleName', 'RoleName', 'NewRole'];
+const OLD_ROLE_ID_KEYS = ['OldRoleId', 'PreviousRoleId'];
+const NEW_ROLE_ID_KEYS = ['NewRoleId', 'RoleId'];
+const JOINED_KEYS = ['TargetJoinedAt', 'JoinedAt', 'MemberJoinDate'];
+
+function pick(desc, keys) {
+  for (const key of keys) {
+    if (desc[key] !== undefined && desc[key] !== null && desc[key] !== '') return desc[key];
+  }
+  return undefined;
+}
+
+function asId(value) {
+  if (value === undefined || value === null) return undefined;
+  if (typeof value === 'number') return value;
+  const match = /(\d+)\s*$/.exec(String(value));
+  return match ? Number(match[1]) : undefined;
+}
+
+export function normalizeAuditEntry(raw) {
+  const actorUser = raw.actor?.user ?? raw.actor?.User ?? null;
+  const actorGroup = raw.actor?.group ?? raw.actor?.Group ?? null;
+  const desc = { ...(raw.description ?? {}) };
+  // Older responses nest the description under "description"/"Description".
+  if (raw.Description && typeof raw.Description === 'object') Object.assign(desc, raw.Description);
+  const created = raw.created ?? raw.Created ?? raw.createdAt;
+  const parsed = created ? new Date(created) : new Date();
+  const createdAt = Number.isNaN(parsed.getTime()) ? new Date().toISOString() : parsed.toISOString();
+
+  const targetId = asId(pick(desc, ID_KEYS)) ?? asId(raw.targetId) ?? asId(raw.TargetId);
+  const targetName = pick(desc, NAME_KEYS) ?? raw.targetName ?? null;
+  const oldRoleName = pick(desc, OLD_ROLE_KEYS) ?? null;
+  const newRoleName = pick(desc, NEW_ROLE_KEYS) ?? null;
+  const joined = pick(desc, JOINED_KEYS);
+
+  return {
+    actionType: raw.actionType ?? raw.ActionType ?? 'Unknown',
+    actorId: asId(actorUser?.userId ?? actorUser?.UserId) ?? asId(raw.actorId) ?? null,
+    actorName: actorUser?.username ?? actorUser?.Username ?? actorGroup?.name ?? null,
+    targetId: targetId ?? null,
+    targetName,
+    oldRoleId: asId(pick(desc, OLD_ROLE_ID_KEYS)) ?? null,
+    oldRoleName,
+    newRoleId: asId(pick(desc, NEW_ROLE_ID_KEYS)) ?? null,
+    newRoleName,
+    joinedAt: joined ? new Date(joined).toISOString() : null,
+    description: humanizeDescription(raw.description ?? desc, {
+      actionType: raw.actionType,
+      actorName: actorUser?.username ?? null,
+      targetName,
+      oldRoleName,
+      newRoleName,
+    }),
+    createdAt,
+    raw,
+  };
+}
+
+const ACTION_LABELS = {
+  ChangeRank: 'changed rank',
+  RemoveMember: 'removed member',
+  AcceptJoinRequest: 'accepted join request',
+  DeclineJoinRequest: 'declined join request',
+  JoinGroup: 'joined group',
+  LeaveGroup: 'left group',
+  BanMember: 'banned member',
+  UnbanMember: 'unbanned member',
+  AssignRole: 'assigned role',
+  UnassignRole: 'unassigned role',
+  UpdateRolesetRank: 'edited role rank',
+  UpdateRolesetData: 'edited role',
+  CreateRoleset: 'created role',
+  DeleteRoleset: 'deleted role',
+};
+
+export function humanizeDescription(desc, ctx = {}) {
+  const parts = [];
+  if (ctx.oldRoleName && ctx.newRoleName) parts.push(`${ctx.oldRoleName} → ${ctx.newRoleName}`);
+  else if (ctx.newRoleName) parts.push(ctx.newRoleName);
+  else if (ctx.oldRoleName) parts.push(ctx.oldRoleName);
+  if (desc && typeof desc === 'object') {
+    for (const [key, value] of Object.entries(desc)) {
+      if (typeof value === 'string' && value.length > 0 && value.length < 120 && !parts.includes(value)) {
+        parts.push(`${key}: ${value}`);
+      }
+    }
+  }
+  return parts.join(' · ') || ACTION_LABELS[ctx.actionType] || '';
+}
+
+export function actionLabel(actionType) {
+  return ACTION_LABELS[actionType] ?? actionType;
+}
+
+// ---------------------------------------------------------------------------
+// Group API
+// ---------------------------------------------------------------------------
+
+export class GroupApi {
+  constructor(group) {
+    this.groupId = Number(group.id);
+    this.apiKey = group.apiKey || null;
+    this.cookie = group.cookie || null;
+    this.base = config.baseUrls;
+  }
+
+  get canWriteCloud() {
+    return Boolean(this.apiKey);
+  }
+
+  get canCookie() {
+    return Boolean(this.cookie);
+  }
+
+  /** Public, no-auth group info. */
+  async getGroupInfo() {
+    return request(`${this.base.groups}/v1/groups/${this.groupId}`);
+  }
+
+  /** Roles via Open Cloud (falls back to public endpoint). */
+  async getRoles() {
+    if (this.apiKey) {
+      const roles = [];
+      let pageToken;
+      do {
+        const url = new URL(`${this.base.apis}/cloud/v2/groups/${this.groupId}/roles`);
+        url.searchParams.set('maxPageSize', '50');
+        if (pageToken) url.searchParams.set('pageToken', pageToken);
+        const page = await request(url.toString(), { apiKey: this.apiKey });
+        for (const role of page?.groupRoles ?? []) {
+          roles.push({
+            id: asId(role.id),
+            name: role.displayName ?? role.name,
+            rank: role.rank,
+            description: role.description ?? null,
+            memberCount: role.memberCount ?? null,
+            permissions: role.permissions ?? null,
+          });
+        }
+        pageToken = page?.nextPageToken;
+      } while (pageToken);
+      if (roles.length) return roles;
+    }
+    const data = await request(`${this.base.groups}/v1/groups/${this.groupId}/roles`);
+    return (data?.roles ?? []).map((role) => ({
+      id: role.id,
+      name: role.name,
+      rank: role.rank,
+      description: role.description ?? null,
+      memberCount: role.memberCount ?? null,
+    }));
+  }
+
+  /** Member directory via the public endpoint (paginated). */
+  async listMembersPage(cursor) {
+    const url = new URL(`${this.base.groups}/v1/groups/${this.groupId}/users`);
+    url.searchParams.set('limit', '100');
+    url.searchParams.set('sortOrder', 'Desc');
+    if (cursor) url.searchParams.set('cursor', cursor);
+    const data = await request(url.toString());
+    return {
+      next: data?.nextPageCursor || null,
+      members: (data?.data ?? []).map((entry) => ({
+        userId: entry.user?.userId,
+        username: entry.user?.username,
+        displayName: entry.user?.displayName,
+        roleId: entry.role?.id,
+        roleName: entry.role?.name,
+        rank: entry.role?.rank,
+      })),
+    };
+  }
+
+  /** Open Cloud membership lookup; returns the membership id used for PATCH. */
+  async findMembership(userId, { scanLimit = 4000 } = {}) {
+    if (!this.apiKey) return null;
+    let pageToken;
+    let scanned = 0;
+    do {
+      const url = new URL(`${this.base.apis}/cloud/v2/groups/${this.groupId}/memberships`);
+      url.searchParams.set('maxPageSize', '100');
+      if (pageToken) url.searchParams.set('pageToken', pageToken);
+      const page = await request(url.toString(), { apiKey: this.apiKey });
+      for (const membership of page?.groupMemberships ?? []) {
+        const id = asId(membership.user);
+        if (id === Number(userId)) return membership;
+      }
+      scanned += page?.groupMemberships?.length ?? 0;
+      pageToken = page?.nextPageToken;
+    } while (pageToken && scanned < scanLimit);
+    return null;
+  }
+
+  async countCloudMemberships(maxPages = 3) {
+    if (!this.apiKey) return null;
+    let pageToken;
+    let total = 0;
+    for (let i = 0; i < maxPages; i += 1) {
+      const url = new URL(`${this.base.apis}/cloud/v2/groups/${this.groupId}/memberships`);
+      url.searchParams.set('maxPageSize', '100');
+      if (pageToken) url.searchParams.set('pageToken', pageToken);
+      const page = await request(url.toString(), { apiKey: this.apiKey });
+      total += page?.groupMemberships?.length ?? 0;
+      pageToken = page?.nextPageToken;
+      if (!pageToken) break;
+    }
+    return { sampled: total, complete: !pageToken };
+  }
+
+  /**
+   * Set a member's role.
+   * Prefers Open Cloud (API key), falls back to the legacy cookie endpoint.
+   */
+  async setRank(userId, role, { membership = null } = {}) {
+    const roleId = Number(role.id ?? role.roleId);
+    if (this.apiKey) {
+      const membershipId = membership ? asId(membership.path ?? membership.name) : null;
+      const target = membershipId ?? Number(userId);
+      try {
+        const data = await request(`${this.base.apis}/cloud/v2/groups/${this.groupId}/memberships/${target}`, {
+          method: 'PATCH',
+          apiKey: this.apiKey,
+          body: { role: `groups/${this.groupId}/roles/${roleId}` },
+        });
+        return { via: 'cloud', data };
+      } catch (err) {
+        if (!this.cookie) throw err;
+      }
+    }
+    if (this.cookie) {
+      const data = await request(`${this.base.groups}/v1/groups/${this.groupId}/users/${userId}`, {
+        method: 'PATCH',
+        cookie: this.cookie,
+        body: { roleId },
+      });
+      return { via: 'cookie', data };
+    }
+    throw new RobloxError(
+      'No write credentials for this group. Add a Roblox Open Cloud API key (group:write) or a .ROBLOSECURITY cookie.',
+      { status: 401 },
+    );
+  }
+
+  /** Kick a member. Open Cloud has no kick endpoint yet, so a cookie is required. */
+  async kick(userId) {
+    if (!this.cookie) {
+      throw new RobloxError('Kicking a member requires a .ROBLOSECURITY cookie on this group (Roblox has no Open Cloud kick API).', {
+        status: 401,
+      });
+    }
+    return request(`${this.base.groups}/v1/groups/${this.groupId}/users/${userId}`, {
+      method: 'DELETE',
+      cookie: this.cookie,
+    });
+  }
+
+  /** Accept an already-existing join request (used to restore a kicked member). */
+  async acceptJoinRequest(userId) {
+    const url = new URL(`${this.base.groups}/v1/groups/${this.groupId}/join-requests/users/${userId}`);
+    try {
+      return await request(url.toString(), { method: 'POST', cookie: this.cookie, apiKey: this.apiKey ?? undefined });
+    } catch (err) {
+      if (!this.apiKey) throw err;
+      // Try Open Cloud flow: list requests then accept by id.
+      const listing = await request(`${this.base.apis}/cloud/v2/groups/${this.groupId}/join-requests?maxPageSize=100`, {
+        apiKey: this.apiKey,
+      });
+      for (const jr of listing?.groupJoinRequests ?? []) {
+        if (asId(jr.user) === Number(userId)) {
+          const id = asId(jr.path);
+          return request(`${this.base.apis}/cloud/v2/groups/${this.groupId}/join-requests/${id}:accept`, {
+            method: 'POST',
+            apiKey: this.apiKey,
+          });
+        }
+      }
+      throw err;
+    }
+  }
+
+  /** Join requests (Open Cloud when possible). */
+  async listJoinRequests() {
+    if (this.apiKey) {
+      const out = [];
+      let pageToken;
+      do {
+        const url = new URL(`${this.base.apis}/cloud/v2/groups/${this.groupId}/join-requests`);
+        url.searchParams.set('maxPageSize', '100');
+        if (pageToken) url.searchParams.set('pageToken', pageToken);
+        const page = await request(url.toString(), { apiKey: this.apiKey });
+        for (const jr of page?.groupJoinRequests ?? []) {
+          out.push({
+            id: asId(jr.path),
+            userId: asId(jr.user),
+            created: jr.createTime ?? null,
+          });
+        }
+        pageToken = page?.nextPageToken;
+      } while (pageToken);
+      return out;
+    }
+    const data = await request(`${this.base.groups}/v1/groups/${this.groupId}/join-requests?limit=100`, {
+      cookie: this.cookie,
+    });
+    return (data?.data ?? []).map((jr) => ({
+      id: jr.requester?.userId,
+      userId: jr.requester?.userId,
+      created: jr.created ?? null,
+    }));
+  }
+
+  /**
+   * Audit log. Prefers the Open Cloud legacy-groups route (API key capable),
+   * then falls back to the cookie-authenticated endpoint.
+   */
+  async fetchAuditLog({ limit = 100, cursor, actionType, sortOrder = 'Desc' } = {}) {
+    const build = (base) => {
+      const url = new URL(`${base}/legacy-groups/v1/groups/${this.groupId}/audit-log`);
+      url.searchParams.set('limit', String(limit));
+      url.searchParams.set('sortOrder', sortOrder);
+      if (cursor) url.searchParams.set('cursor', cursor);
+      if (actionType) url.searchParams.set('actionType', actionType);
+      return url.toString();
+    };
+
+    if (this.apiKey) {
+      try {
+        const data = await request(build(this.base.apis), { apiKey: this.apiKey });
+        return toAuditPage(data);
+      } catch (err) {
+        if (!this.cookie) throw err;
+      }
+    }
+    if (this.cookie) {
+      const data = await request(
+        build(this.base.groups).replace('/legacy-groups/v1/groups', '/v1/groups'),
+        { cookie: this.cookie },
+      );
+      return toAuditPage(data);
+    }
+    throw new RobloxError(
+      'The audit log needs credentials. Add an Open Cloud API key with "group:read" (audit log) or a .ROBLOSECURITY cookie.',
+      { status: 401 },
+    );
+  }
+}
+
+function toAuditPage(data) {
+  return {
+    entries: (data?.data ?? []).map(normalizeAuditEntry),
+    next: data?.nextPageCursor || null,
+    previous: data?.previousPageCursor || null,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// User lookups (public, unauthenticated)
+// ---------------------------------------------------------------------------
+
+export async function lookupUsersByNames(names) {
+  if (!names.length) return [];
+  return request(`${config.baseUrls.users}/v1/usernames/users`, {
+    method: 'POST',
+    body: { usernames: names.slice(0, 10), excludeBannedUsers: false },
+  });
+}
+
+export async function getUserById(userId) {
+  return request(`${config.baseUrls.users}/v1/users/${Number(userId)}`);
+}
+
+export async function getUserThumbnails(userIds, size = '150x150') {
+  const ids = userIds.filter(Boolean).slice(0, 100);
+  if (!ids.length) return {};
+  const url = new URL(`${config.baseUrls.thumbnails}/v1/users/avatar-headshot`);
+  url.searchParams.set('userIds', ids.join(','));
+  url.searchParams.set('size', size);
+  url.searchParams.set('format', 'Png');
+  url.searchParams.set('isCircular', 'true');
+  const data = await request(url.toString());
+  const out = {};
+  for (const entry of data?.data ?? []) out[entry.targetId] = entry.imageUrl;
+  return out;
+}
+
+export async function getGroupIcon(groupId) {
+  const url = new URL(`${config.baseUrls.thumbnails}/v1/groups/icons`);
+  url.searchParams.set('groupIds', String(Number(groupId)));
+  url.searchParams.set('size', '150x150');
+  url.searchParams.set('format', 'Png');
+  const data = await request(url.toString());
+  return data?.data?.[0]?.imageUrl ?? null;
+}
+
+export async function resolveUser({ userId, username }) {
+  if (userId) {
+    try {
+      const user = await getUserById(userId);
+      return { userId: user.id, username: user.name, displayName: user.displayName };
+    } catch {
+      return { userId: Number(userId), username: null, displayName: null };
+    }
+  }
+  if (username) {
+    const res = await lookupUsersByNames([username]);
+    const found = res?.data?.[0];
+    if (!found) return null;
+    return { userId: found.id, username: found.name, displayName: found.displayName };
+  }
+  return null;
+}

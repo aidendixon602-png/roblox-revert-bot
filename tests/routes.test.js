@@ -1,0 +1,186 @@
+// HTTP API tests against the mock Roblox backend (writes included).
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+
+const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'revert-bot-routes-'));
+const mock = await import('./mock-roblox.js');
+const mockRoblox = mock.createMockRoblox({ groupId: 555 });
+const base = await mockRoblox.listen();
+
+process.env.ROBLOX_GROUPS_BASE = base;
+process.env.ROBLOX_APIS_BASE = base;
+process.env.ROBLOX_USERS_BASE = base;
+process.env.ROBLOX_THUMBNAILS_BASE = base;
+process.env.DATA_DIR = tmpDir;
+process.env.ADMIN_PASSWORD = 'route-test-pass';
+process.env.ADMIN_USER = 'admin';
+process.env.POLL_INTERVAL_SECONDS = '3600';
+process.env.DEMO = '1';
+
+const { startServer } = await import('../src/server.js');
+
+let ctx;
+let origin;
+let cookie;
+
+test.before(async () => {
+  ctx = await startServer({ port: 0, host: '127.0.0.1', dbFile: path.join(tmpDir, 'routes.db') });
+  origin = `http://127.0.0.1:${ctx.port}`;
+  const res = await fetch(`${origin}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'admin', password: 'route-test-pass' }),
+  });
+  cookie = res.headers.get('set-cookie').split(';')[0];
+
+  // Seed a group pointing at the mock backend.
+  ctx.store.upsertGroup({ id: 555, name: 'Mock Group', apiKey: 'test-key', cookie: 'test-cookie', policy: { mode: 'alert' } });
+  ctx.store.replaceRoles(555, mock.ROLES);
+});
+
+test.after(async () => {
+  ctx.monitor.stop();
+  await new Promise((resolve) => ctx.server.close(resolve));
+  ctx.store.close();
+  await mockRoblox.close();
+  fs.rmSync(tmpDir, { recursive: true, force: true });
+});
+
+function api(pathname, { method = 'GET', body } = {}) {
+  return fetch(`${origin}${pathname}`, {
+    method,
+    headers: { 'Content-Type': 'application/json', Cookie: cookie },
+    body: body ? JSON.stringify(body) : undefined,
+  });
+}
+
+test('sync pulls roles and members into the cache', async () => {
+  const res = await api('/api/groups/555/sync', { method: 'POST', body: { pages: 1 } });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.ok(data.roles >= 5);
+  assert.ok(data.members >= 1);
+
+  const members = await (await api('/api/groups/555/members')).json();
+  assert.ok(members.total >= 1);
+  assert.ok(members.members.every((m) => typeof m.userId === 'number'));
+});
+
+test('rank changes a single member through the mock API', async () => {
+  mockRoblox.state.rankCalls = [];
+  const res = await api('/api/groups/555/rank', {
+    method: 'POST',
+    body: { users: [{ userId: 1 }], rank: 80 },
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.results[0].ok, true);
+  assert.equal(data.role.name, 'Staff');
+  assert.deepEqual(mockRoblox.state.rankCalls.at(-1), { userId: 1, roleId: 3 });
+});
+
+test('bulk rank handles mixed success and failure', async () => {
+  const res = await api('/api/groups/555/rank', {
+    method: 'POST',
+    body: { users: [{ userId: 2 }, 'not a valid username!!'], rank: 5 },
+  });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.results.filter((r) => r.ok).length, 1);
+  assert.equal(data.results.filter((r) => !r.ok).length, 1);
+  assert.match(data.results.find((r) => !r.ok).error, /Invalid user entry/);
+});
+
+test('rank rejects an unknown role', async () => {
+  const res = await api('/api/groups/555/rank', { method: 'POST', body: { users: [{ userId: 1 }], rank: 999 } });
+  assert.equal(res.status, 400);
+});
+
+test('kick calls the legacy endpoint with the stored cookie', async () => {
+  mockRoblox.state.kickCalls = [];
+  const res = await api('/api/groups/555/kick', { method: 'POST', body: { users: [2] } });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.results[0].ok, true);
+  assert.deepEqual(mockRoblox.state.kickCalls.at(-1), { userId: 2 });
+});
+
+test('audit entries can be reverted by id', async () => {
+  ctx.store.insertAction(555, {
+    actionType: 'ChangeRank',
+    actorId: 10,
+    actorName: 'CompromisedMod',
+    targetId: 42,
+    targetName: 'Alt',
+    oldRoleId: 1,
+    oldRoleName: 'Guest',
+    newRoleId: 4,
+    newRoleName: 'Admin',
+    createdAt: new Date().toISOString(),
+  });
+  const { rows } = ctx.store.listActions(555, { limit: 1 });
+  const actionId = rows[0].id;
+  mockRoblox.state.rankCalls = [];
+
+  const res = await api(`/api/groups/555/audit/${actionId}/revert`, { method: 'POST', body: {} });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.equal(data.ok, true);
+  assert.deepEqual(mockRoblox.state.rankCalls.at(-1), { userId: 42, roleId: 1 });
+
+  const audited = await (await api('/api/groups/555/audit?limit=1')).json();
+  assert.equal(audited.actions[0].revert_status, 'reverted');
+});
+
+test('panic revert undoes a whole window', async () => {
+  ctx.store.insertAction(555, {
+    actionType: 'ChangeRank',
+    actorId: 66,
+    actorName: 'RaidLeader',
+    targetId: 77,
+    targetName: 'Alt2',
+    oldRoleId: 2,
+    oldRoleName: 'Member',
+    newRoleId: 4,
+    newRoleName: 'Admin',
+    createdAt: new Date().toISOString(),
+  });
+  mockRoblox.state.rankCalls = [];
+  const res = await api('/api/groups/555/panic', { method: 'POST', body: { window: '15m' } });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  assert.ok(data.reverted >= 1);
+  assert.ok(mockRoblox.state.rankCalls.length >= 1);
+});
+
+test('audit CSV export returns a download', async () => {
+  const res = await api('/api/groups/555/audit/export');
+  assert.equal(res.status, 200);
+  assert.match(res.headers.get('content-type'), /text\/csv/);
+  assert.match(res.headers.get('content-disposition'), /attachment/);
+  const csv = await res.text();
+  assert.match(csv.split('\n')[0], /action_type/);
+});
+
+test('test endpoint reports credential status', async () => {
+  const res = await api('/api/groups/555/test', { method: 'POST', body: {} });
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  const labels = data.results.map((r) => r.label);
+  assert.ok(labels.includes('Group info (public)'));
+  assert.ok(labels.includes('Audit log'));
+  assert.equal(data.canWrite, true);
+});
+
+test('unknown group id returns 404', async () => {
+  const res = await api('/api/groups/999999/audit');
+  assert.equal(res.status, 404);
+});
+
+test('reverting a non-existent action returns 404', async () => {
+  const res = await api('/api/groups/555/audit/99999/revert', { method: 'POST', body: {} });
+  assert.equal(res.status, 404);
+});
