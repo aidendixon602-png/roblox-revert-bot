@@ -16,6 +16,8 @@ export function createMockRoblox({ groupId = 555 } = {}) {
     auditEntries: [],
     rankCalls: [],
     assignCalls: [],
+    unassignCalls: [],
+    roleWriteAttempts: 0,
     kickCalls: [],
     members: new Map([
       [1, { userId: 1, roleId: 2 }],
@@ -73,29 +75,40 @@ export function createMockRoblox({ groupId = 555 } = {}) {
       const groupMemberships = [...state.members.values()].filter((m) => !filterId || m.userId === Number(filterId)).map((m) => ({
         path: `groups/${groupId}/memberships/${state.opaqueMembershipIds ? `member_${m.userId}` : m.userId}`,
         user: `users/${m.userId}`,
+        role: `groups/${groupId}/roles/${m.roleId}`,
+        ...(state.omitMembershipRoles ? {} : { roles: (m.roles ?? [m.roleId]).map((id) => `groups/${groupId}/roles/${id}`) }),
       }));
       return json(200, { groupMemberships, nextPageToken: null });
     }
 
-    // Additive multi-role assignment; existing roles must be preserved.
-    const assignMatch = new RegExp(`^/cloud/v2/groups/${groupId}/memberships/(?:member_)?(\\d+):assignRole$`).exec(url.pathname);
-    if (assignMatch && req.method === 'POST') {
+    // Add/remove a role without replacing other roles.
+    const roleMatch = new RegExp(`^/cloud/v2/groups/${groupId}/memberships/(?:member_)?(\\d+):(assignRole|unassignRole)$`).exec(url.pathname);
+    if (roleMatch && req.method === 'POST') {
       if (!req.headers['x-api-key']) return json(401, { message: 'api key required' });
-      const userId = Number(assignMatch[1]);
+      const userId = Number(roleMatch[1]);
       const body = await readBody(req);
       const roleId = Number(String(body.role ?? '').split('/').pop());
+      state.roleWriteAttempts++;
+      if (state.roleWriteStatus) return json(state.roleWriteStatus, { message: 'simulated failure' });
       if (!state.members.has(userId)) return json(404, { message: 'not a member' });
-      state.assignCalls.push({ userId, roleId, body });
       const member = state.members.get(userId);
-      member.roles = [...new Set([...(member.roles ?? [member.roleId]), roleId])];
+      const roles = member.roles ?? [member.roleId];
+      if (roleMatch[2] === 'assignRole') {
+        state.assignCalls.push({ userId, roleId, body });
+        member.roles = [...new Set([...roles, roleId])];
+      } else {
+        state.unassignCalls.push({ userId, roleId, body });
+        member.roles = roles.filter((r) => r !== roleId);
+      }
       return json(200, {});
     }
 
     // --- rank via Open Cloud PATCH ---
-    const membershipMatch = new RegExp(`^/cloud/v2/groups/${groupId}/memberships/(\\d+)$`).exec(url.pathname);
+    const membershipMatch = new RegExp(`^/cloud/v2/groups/${groupId}/memberships/(?:member_)?(\\d+)$`).exec(url.pathname);
     if (membershipMatch && req.method === 'PATCH') {
       if (!req.headers['x-api-key']) return json(401, { message: 'api key required' });
       const userId = Number(membershipMatch[1]);
+      if (!state.members.has(userId)) return json(404, { message: 'not a member' });
       const body = await readBody(req);
       const roleId = Number(String(body.role ?? '').split('/').pop());
       state.rankCalls.push({ userId, roleId });

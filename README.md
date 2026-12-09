@@ -138,10 +138,11 @@ The gate needs a cookie to kick (same limitation as the rest of the bot).
 
 ## Reverting a raid
 
-1. **Audit log** → filter by the attacker's user id, or click `flagged`.
-2. Either revert rows individually, or use **Revert burst** with the attacker's user id to undo
-   everything they did in a window.
-3. Or hit **⚠ Panic revert** in the top bar to revert the last 15 minutes wholesale.
+1. Secure the group and review Roblox's audit log.
+2. Use **Raid recovery** to search older pages, choose verified affected members,
+   and preview a role addition before applying it.
+3. **Avoid Revert burst, Panic revert, and automatic rank reverts for multi-role
+   groups:** they use set-rank and can remove other roles.
 
 Kicks are handled differently because Roblox cannot un-kick a user: the bot puts them in the
 **recovery queue** and tries to accept an existing join request (which restores their old rank).
@@ -149,19 +150,26 @@ If they have to rejoin manually, the queue remembers the rank to give them back.
 
 ## Bot API
 
-Get the token from **Settings → Bot API token**, then:
-
-```bash
-curl -X POST http://localhost:8080/api/bot/rank \
-  -H "Authorization: Bearer rb_xxxxxxxx" \
-  -H "Content-Type: application/json" \
-  -d '{"groupId": 1234567, "username": "Builderman", "rank": 80}'
-```
+Get the token from **Settings → Bot API token**. It grants access to every
+configured group, including live writes; keep it secret and use HTTPS when
+connecting remotely. **Rotate token** immediately revokes the old token and
+invalidates its pending previews. The token is stored in the local database,
+which is not encrypted.
 
 | Endpoint | Purpose |
 | --- | --- |
 | `GET /api/bot/groups` | List configured groups |
-| `POST /api/bot/rank` | Rank by `roleId`, `rank`, or `role` name with `userId`/`username` |
+| `GET /api/bot/groups/:id/roles` | List cached group roles |
+| `GET /api/bot/groups/:id/members/:userId/roles` | Read a member's current Open Cloud roles |
+| `GET /api/bot/groups/:id/audit` | Read locally cached audit entries (up to 100 per page) |
+| `POST /api/bot/groups/:id/role-operations/preview` | Preview adding or removing one role for up to 25 users |
+| `POST /api/bot/groups/:id/role-operations/execute` | Apply the preview after explicit confirmation |
+| `POST /api/bot/rank` | **Legacy set-rank:** replaces other roles; use with care |
+
+See [API documentation](docs/api.md) for requests, results, and safety limits.
+The dashboard's **Ranking → Add or remove a role** offers the same previewed
+operations without replacing other roles. Preview does not write; execution is a
+real write regardless of the group's dry-run policy. Test on one user first.
 
 ## Configuration
 

@@ -16,10 +16,11 @@ import { GroupApi, resolveUser, getUserThumbnails, getGroupIcon } from '../roblo
 import { DEFAULT_POLICY } from '../db.js';
 import { RevertEngine } from '../revert.js';
 import { maybeNotify } from '../notify.js';
-import { toCsv, parseDuration, safeJsonParse } from '../util.js';
+import { toCsv, parseDuration, safeJsonParse, randomToken } from '../util.js';
 import { logger } from '../logger.js';
 import { joinGateConfigOf } from '../joinGateConfig.js';
 import { IncidentRecovery } from '../incidentRecovery.js';
+import { RoleOperations } from '../roleOperations.js';
 
 const RANK_ACTIONS = ['ChangeRank', 'RemoveMember', 'BanMember', 'AcceptJoinRequest', 'DeclineJoinRequest', 'JoinGroup', 'LeaveGroup', 'BanMember', 'UnbanMember'];
 
@@ -27,6 +28,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
   const r = new Router();
   const reverter = new RevertEngine({ store, logger });
   const incident = new IncidentRecovery(store);
+  const roleOperations = new RoleOperations(store);
 
   const freshGroup = (id) => {
     const group = store.getGroup(id);
@@ -253,6 +255,31 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     });
   });
 
+  // Open Cloud can return all visible roles, unlike the legacy member cache.
+  const readMemberRoles = async (group, userId) => {
+    const id = Number(userId);
+    if (!Number.isSafeInteger(id) || id <= 0) throw new HttpError(400, 'Invalid user ID');
+    if (!group.apiKey) throw new HttpError(400, 'An Open Cloud API key is required');
+    const member = await new GroupApi(group).findMembership(id);
+    if (!member) throw new HttpError(404, 'Membership not found');
+    const parse = (value) => {
+      const match = new RegExp(`^groups/${group.id}/roles/(\\d+)$`).exec(String(value ?? ''));
+      if (!match) return null;
+      const roleId = Number(match[1]);
+      const cached = group.roles.find((r) => r.id === roleId);
+      return { id: roleId, name: cached?.name ?? null, rank: cached?.rank ?? null };
+    };
+    return {
+      userId: id,
+      highestRole: parse(member.role),
+      roles: Array.isArray(member.roles) ? member.roles.map(parse).filter(Boolean) : [],
+      rolesListReturned: Array.isArray(member.roles),
+    };
+  };
+  r.get('/api/groups/:id/members/:userId/roles', requireAuth, async (ctx) => {
+    sendJson(ctx.res, 200, await readMemberRoles(freshGroup(ctx.params.id), ctx.params.userId));
+  });
+
   // ---- audit log ----
   r.get('/api/groups/:id/audit', requireAuth, async (ctx) => {
     const group = freshGroup(ctx.params.id);
@@ -384,6 +411,14 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     sendJson(ctx.res, 200, { ok: true });
   });
 
+  // Multi-role operations require a preview before a live change.
+  r.post('/api/groups/:id/role-operations/preview', requireAuth, csrfGuard, async (ctx) => {
+    sendJson(ctx.res, 200, await roleOperations.preview(freshGroup(ctx.params.id), `session:${ctx.session.token}`, await readJsonBody(ctx.req)));
+  });
+  r.post('/api/groups/:id/role-operations/execute', requireAuth, csrfGuard, async (ctx) => {
+    sendJson(ctx.res, 200, await roleOperations.execute(freshGroup(ctx.params.id), `session:${ctx.session.token}`, await readJsonBody(ctx.req)));
+  });
+
   // ---- ranking ----
   r.post('/api/groups/:id/rank', requireAuth, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
@@ -494,6 +529,12 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     });
   });
 
+  r.post('/api/settings/token/rotate', requireAuth, csrfGuard, async (ctx) => {
+    const token = `rb_${randomToken(24)}`;
+    store.setSetting('api.token', token);
+    sendJson(ctx.res, 200, { apiToken: token });
+  });
+
   r.post('/api/settings/test-webhook', requireAuth, csrfGuard, async (ctx) => {
     const body = await readJsonBody(ctx.req);
     const group = freshGroup(body.groupId);
@@ -518,11 +559,34 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     const header = ctx.req.headers.authorization ?? '';
     const token = header.startsWith('Bearer ') ? header.slice(7) : ctx.req.headers['x-api-token'];
     if (!apiTokenMatches(store, token)) throw new HttpError(401, 'Invalid API token');
+    ctx.roleOwner = `bot:${token}`;
     return next();
   };
 
   r.get('/api/bot/groups', botAuth, async (ctx) => {
     sendJson(ctx.res, 200, store.listGroups().map((g) => ({ id: g.id, name: g.name, mode: g.policy.mode })));
+  });
+
+  r.get('/api/bot/groups/:id/members/:userId/roles', botAuth, async (ctx) => {
+    sendJson(ctx.res, 200, await readMemberRoles(freshGroup(ctx.params.id), ctx.params.userId));
+  });
+  r.get('/api/bot/groups/:id/roles', botAuth, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    sendJson(ctx.res, 200, group.roles.map(({ id, name, rank }) => ({ id, name, rank })));
+  });
+  r.get('/api/bot/groups/:id/audit', botAuth, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    const limit = Math.min(100, Math.max(1, Number(ctx.query.get('limit')) || 50));
+    const offset = Math.min(10000, Math.max(0, Number(ctx.query.get('offset')) || 0));
+    const { rows, total } = store.listActions(group.id, { limit: Math.floor(limit), offset: Math.floor(offset), actorId: ctx.query.get('actorId') || undefined, actionType: ctx.query.get('actionType') || undefined });
+    // Return only the curated columns, never raw payloads or credentials.
+    sendJson(ctx.res, 200, { total, actions: rows.map(({ id, action_type, actor_id, actor_name, target_id, target_name, old_role_name, new_role_name, description, created_at, revert_status }) => ({ id, action_type, actor_id, actor_name, target_id, target_name, old_role_name, new_role_name, description, created_at, revert_status })) });
+  });
+  r.post('/api/bot/groups/:id/role-operations/preview', botAuth, async (ctx) => {
+    sendJson(ctx.res, 200, await roleOperations.preview(freshGroup(ctx.params.id), ctx.roleOwner, await readJsonBody(ctx.req)));
+  });
+  r.post('/api/bot/groups/:id/role-operations/execute', botAuth, async (ctx) => {
+    sendJson(ctx.res, 200, await roleOperations.execute(freshGroup(ctx.params.id), ctx.roleOwner, await readJsonBody(ctx.req)));
   });
 
   r.post('/api/bot/rank', botAuth, async (ctx) => {
@@ -532,6 +596,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     if (!role) throw new HttpError(400, 'Unknown role');
     const user = await resolveUser({ userId: body.userId, username: body.username });
     if (!user) throw new HttpError(404, 'User not found');
+    if (group.policy.watchTargetIds.map(Number).includes(Number(user.userId))) throw new HttpError(403, 'User is on the watch list');
     const api = new GroupApi(group);
     const membership = await api.findMembership(user.userId).catch(() => null);
     await api.setRank(user.userId, role, { membership });

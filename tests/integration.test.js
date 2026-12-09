@@ -125,6 +125,7 @@ test('polling is idempotent (no duplicate rows)', async () => {
 });
 
 test('auto-revert mode restores the previous rank', async () => {
+  mockRoblox.state.members.set(42, { userId: 42, roleId: 4 });
   const { store } = makeStore();
   store.upsertGroup({
     id: 555,
