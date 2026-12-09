@@ -19,12 +19,14 @@ import { maybeNotify } from '../notify.js';
 import { toCsv, parseDuration, safeJsonParse } from '../util.js';
 import { logger } from '../logger.js';
 import { joinGateConfigOf } from '../joinGateConfig.js';
+import { IncidentRecovery } from '../incidentRecovery.js';
 
 const RANK_ACTIONS = ['ChangeRank', 'RemoveMember', 'BanMember', 'AcceptJoinRequest', 'DeclineJoinRequest', 'JoinGroup', 'LeaveGroup', 'BanMember', 'UnbanMember'];
 
 export function buildRoutes({ store, monitor, joinGate, config }) {
   const r = new Router();
   const reverter = new RevertEngine({ store, logger });
+  const incident = new IncidentRecovery(store);
 
   const freshGroup = (id) => {
     const group = store.getGroup(id);
@@ -299,6 +301,20 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     await monitor.pollGroup(group);
     const { total } = store.listActions(group.id, { limit: 1 });
     sendJson(ctx.res, 200, { ok: true, total });
+  });
+
+  // Historical recovery is isolated from the live monitor; fetching does not trigger automation.
+  r.post('/api/groups/:id/incident/search', requireAuth, csrfGuard, async (ctx) => {
+    sendJson(ctx.res, 200, await incident.search(freshGroup(ctx.params.id), ctx.session.token, await readJsonBody(ctx.req)));
+  });
+  r.post('/api/groups/:id/incident/:token/next', requireAuth, csrfGuard, async (ctx) => {
+    sendJson(ctx.res, 200, await incident.next(freshGroup(ctx.params.id), ctx.session.token, ctx.params.token));
+  });
+  r.post('/api/groups/:id/incident/:token/preview', requireAuth, csrfGuard, async (ctx) => {
+    sendJson(ctx.res, 200, incident.preview(freshGroup(ctx.params.id), ctx.session.token, ctx.params.token, await readJsonBody(ctx.req)));
+  });
+  r.post('/api/groups/:id/incident/:token/execute', requireAuth, csrfGuard, async (ctx) => {
+    sendJson(ctx.res, 200, await incident.execute(freshGroup(ctx.params.id), ctx.session.token, ctx.params.token, await readJsonBody(ctx.req)));
   });
 
   // ---- reverts ----

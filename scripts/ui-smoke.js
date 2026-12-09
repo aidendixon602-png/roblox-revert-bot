@@ -89,7 +89,7 @@ globalThis.fetch = (url, opts = {}) =>
 await import('../public/app.js');
 await new Promise((r) => setTimeout(r, 800));
 
-const pages = ['overview', 'audit', 'members', 'ranking', 'alerts', 'protection', 'joingate', 'settings'];
+const pages = ['overview', 'audit', 'incident', 'members', 'ranking', 'alerts', 'protection', 'joingate', 'settings'];
 let failures = 0;
 const menu = document.querySelector('#menu-btn');
 const app = document.querySelector('#app-view');

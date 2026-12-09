@@ -15,6 +15,7 @@ export function createMockRoblox({ groupId = 555 } = {}) {
   const state = {
     auditEntries: [],
     rankCalls: [],
+    assignCalls: [],
     kickCalls: [],
     members: new Map([
       [1, { userId: 1, roleId: 2 }],
@@ -55,20 +56,39 @@ export function createMockRoblox({ groupId = 555 } = {}) {
     if (url.pathname === `/legacy-groups/v1/groups/${groupId}/audit-log`) {
       if (!req.headers['x-api-key']) return json(401, { code: 'UNAUTHENTICATED', message: 'api key required' });
       const limit = Number(url.searchParams.get('limit') ?? 100);
+      const actor = url.searchParams.get('userId');
+      const entries = actor ? state.auditEntries.filter((e) => String(e.actor?.user?.userId) === actor) : state.auditEntries;
+      const offset = Number(url.searchParams.get('cursor') ?? 0);
       return json(200, {
-        data: state.auditEntries.slice(0, limit),
-        nextPageCursor: null,
-        previousPageCursor: null,
+        data: entries.slice(offset, offset + limit),
+        nextPageCursor: offset + limit < entries.length ? String(offset + limit) : null,
+        previousPageCursor: offset ? String(Math.max(0, offset - limit)) : null,
       });
     }
 
     // --- memberships (Open Cloud) ---
     if (url.pathname === `/cloud/v2/groups/${groupId}/memberships` && req.method === 'GET') {
-      const groupMemberships = [...state.members.values()].map((m) => ({
-        path: `groups/${groupId}/memberships/${m.userId}`,
+      const filter = url.searchParams.get('filter');
+      const filterId = filter && /users\/(\d+)/.exec(filter)?.[1];
+      const groupMemberships = [...state.members.values()].filter((m) => !filterId || m.userId === Number(filterId)).map((m) => ({
+        path: `groups/${groupId}/memberships/${state.opaqueMembershipIds ? `member_${m.userId}` : m.userId}`,
         user: `users/${m.userId}`,
       }));
       return json(200, { groupMemberships, nextPageToken: null });
+    }
+
+    // Additive multi-role assignment; existing roles must be preserved.
+    const assignMatch = new RegExp(`^/cloud/v2/groups/${groupId}/memberships/(?:member_)?(\\d+):assignRole$`).exec(url.pathname);
+    if (assignMatch && req.method === 'POST') {
+      if (!req.headers['x-api-key']) return json(401, { message: 'api key required' });
+      const userId = Number(assignMatch[1]);
+      const body = await readBody(req);
+      const roleId = Number(String(body.role ?? '').split('/').pop());
+      if (!state.members.has(userId)) return json(404, { message: 'not a member' });
+      state.assignCalls.push({ userId, roleId, body });
+      const member = state.members.get(userId);
+      member.roles = [...new Set([...(member.roles ?? [member.roleId]), roleId])];
+      return json(200, {});
     }
 
     // --- rank via Open Cloud PATCH ---

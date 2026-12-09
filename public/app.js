@@ -253,6 +253,7 @@ function openAddGroup() {
 const ROUTES = {
   overview: { title: 'Overview', sub: 'Health, activity and recent alerts', render: renderOverview },
   audit: { title: 'Audit log', sub: 'Every group action, revertible in one click', render: renderAudit },
+  incident: { title: 'Raid recovery', sub: 'Review historical actions and restore roles in small batches', render: renderIncident },
   members: { title: 'Members', sub: 'Search, filter and act on group members', render: renderMembers },
   ranking: { title: 'Ranking', sub: 'Bulk rank and kick tools', render: renderRanking },
   alerts: { title: 'Alerts', sub: 'Raid and abuse detections', render: renderAlerts },
@@ -281,7 +282,7 @@ $('#panic-btn').addEventListener('click', async () => {
   openModal({
     title: '⚠ Panic revert',
     bodyHtml: `
-      <div class="danger-box">This reverts <b>every</b> rank change and kick in the window below, unless the actor is trusted. Use it during an active raid.</div>
+      <div class="danger-box">This reverts <b>every</b> rank change and kick in the window below, unless the actor is trusted. Rank reverts can replace and remove other roles. Use with extreme care.</div>
       <div class="field">
         <label>Revert actions from the last</label>
         <select id="panic-window">
@@ -328,7 +329,7 @@ async function renderOverview() {
   view.innerHTML = `
     ${
       status.demo
-        ? `<div class="warn-box" style="margin-bottom:16px">Demo mode is on (DEMO=1). Data is simulated — remove DEMO from your environment to go live.</div>`
+        ? `<div class="warn-box" style="margin-bottom:16px">DEMO=1 only suppresses webhooks. Real Roblox credentials can still make live changes.</div>`
         : ''
     }
     ${
@@ -461,6 +462,7 @@ async function renderAudit() {
   };
 
   view.innerHTML = `
+    <div class="danger-box" style="margin-bottom:14px">Warning: existing rank reverts replace all of a member’s roles. For multi-role recovery, use Raid recovery instead.</div>
     <div class="filters">
       <input id="f-search" type="text" placeholder="Search actor, target, description" value="${esc(filters.search)}" />
       <select id="f-type">
@@ -620,6 +622,105 @@ async function renderAudit() {
 }
 
 // ---------------------------------------------------------------------------
+// Historical incident recovery. Nothing is selected or written automatically.
+// ---------------------------------------------------------------------------
+async function renderIncident() {
+  if (!state.groupId) return needGroup();
+  const groupId = state.groupId;
+  const view = $('#view');
+  let token = null;
+  let roles = [];
+  let page = null;
+  view.innerHTML = `
+    <div class="stack" style="max-width:1000px">
+      <div class="warn-box"><strong>Review carefully.</strong> This tool adds the role you choose to every selected target. It does not prove that an entry removed that role, or that a later change was illegitimate. Check the Roblox audit log first. Other roles are not intentionally removed.</div>
+      <form id="incident-search" class="card stack">
+        <h3>Find an incident</h3>
+        <div class="grid grid-3">
+          <div class="field"><label for="incident-actor">Actor’s numeric user ID</label><input id="incident-actor" type="number" min="1" required /></div>
+          <div class="field"><label for="incident-from">From (your local time)</label><input id="incident-from" type="datetime-local" required /></div>
+          <div class="field"><label for="incident-to">To (your local time)</label><input id="incident-to" type="datetime-local" required /></div>
+        </div>
+        <button class="btn btn-primary" type="submit">Search audit history</button>
+        <p class="muted small">Searches Roblox one page at a time. History may be incomplete or unavailable. Only entries for this actor within the selected times are shown.</p>
+      </form>
+      <div id="incident-page"></div>
+      <div id="incident-results" aria-live="polite"></div>
+    </div>`;
+
+  function renderPage() {
+    const host = $('#incident-page');
+    host.innerHTML = `
+      <div class="card stack">
+        <div><h3>Review this page</h3><p class="muted small">Select only entries you verified. Up to 25 different targets per batch. Names may be display names; user IDs identify the account.</p></div>
+        <div class="table-wrap"><table><thead><tr><th>Select</th><th>When</th><th>Target / ID</th><th>Action</th><th>Details</th></tr></thead><tbody>
+        ${page.entries.length ? page.entries.map((e) => `<tr>
+          <td><input class="incident-select" type="checkbox" value="${e.index}" ${!e.targetId || e.processed ? 'disabled' : ''} aria-label="Select target ${esc(e.targetId ?? 'unavailable')}" /></td>
+          <td>${esc(fmtDateTime(e.createdAt))}</td><td>${esc(e.targetName ?? 'Unknown')}<br><span class="mono">${esc(e.targetId ?? 'No user ID')}</span>${e.processed ? ' · processed' : ''}</td>
+          <td>${esc(e.actionType)}</td><td>${esc(e.description ?? 'No details')}<br><span class="small muted">${esc(JSON.stringify(e.details ?? {}))}</span></td></tr>`).join('') : '<tr><td colspan="5">No matching entries on this page.</td></tr>'}
+        </tbody></table></div>
+        <div class="field"><label for="incident-role">Role to add to selected members</label><select id="incident-role"><option value="">Choose a role</option>${roles.filter((r) => r.rank > 1 && r.rank < 255).map((r) => `<option value="${r.id}">${esc(r.name)} (${r.rank})</option>`).join('')}</select></div>
+        <div class="row"><button class="btn btn-primary" id="incident-preview">Preview selected</button><button class="btn" id="incident-next" ${page.hasNext ? '' : 'disabled'}>Load older page →</button></div>
+        <p class="muted small">Loading the next page replaces this page. Selected entries are not carried over.</p>
+      </div>`;
+    $('#incident-next').addEventListener('click', async (event) => {
+      event.currentTarget.disabled = true;
+      try {
+        page = await api(`/api/groups/${groupId}/incident/${token}/next`, { method: 'POST', body: {} });
+        renderPage();
+      } catch (err) { toast(err.message, 'error'); event.currentTarget.disabled = false; }
+    });
+    $('#incident-preview').addEventListener('click', async (event) => {
+      const indexes = $$('.incident-select:checked', host).map((el) => Number(el.value));
+      const roleId = Number($('#incident-role').value);
+      if (!indexes.length || !roleId) return toast('Select entries and choose a role', 'error');
+      event.currentTarget.disabled = true;
+      try {
+        const preview = await api(`/api/groups/${groupId}/incident/${token}/preview`, { method: 'POST', body: { indexes, roleId } });
+        openModal({
+          title: 'Confirm role recovery',
+          bodyHtml: `<div class="danger-box">This will add <strong>${esc(preview.role.name)}</strong> to ${preview.entries.length} member(s). This grants the role’s permissions. Verify every person and the incident details below; later legitimate removals may be undone.</div>
+            <div class="table-wrap"><table><thead><tr><th>Target / ID</th><th>Action</th><th>Details</th></tr></thead><tbody>${preview.entries.map((e) => `<tr><td>${esc(e.targetName ?? 'Unknown')}<br>${esc(e.targetId)}</td><td>${esc(e.actionType)}</td><td>${esc(e.description ?? '')}<br>${esc(JSON.stringify(e.details ?? {}))}<br>${esc(fmtDateTime(e.createdAt))}</td></tr>`).join('')}</tbody></table></div>
+            <div class="field"><label for="incident-confirm">Type RESTORE to confirm</label><input id="incident-confirm" type="text" autocomplete="off" /></div>`,
+          footerHtml: '<button class="btn" data-close-modal>Cancel</button><button class="btn btn-danger" id="incident-execute">Add role to selected</button>',
+          onMount: () => {
+            $$('[data-close-modal]', $('#modal-root')).forEach((el) => el.addEventListener('click', closeModal));
+            $('#incident-execute').addEventListener('click', async (click) => {
+              const confirmation = $('#incident-confirm').value;
+              if (confirmation !== 'RESTORE') return toast('Type RESTORE to confirm', 'error');
+              click.currentTarget.disabled = true;
+              try {
+                const outcome = await api(`/api/groups/${groupId}/incident/${token}/execute`, { method: 'POST', body: { previewId: preview.previewId, confirmation } });
+                closeModal();
+                const succeeded = new Set(outcome.results.filter((r) => r.status === 'success').map((r) => r.targetId));
+                page.entries.forEach((e) => { if (succeeded.has(e.targetId)) e.processed = true; });
+                renderPage();
+                $('#incident-results').innerHTML = `<div class="card"><h3>Batch results</h3><div class="table-wrap"><table><thead><tr><th>Target</th><th>Status</th><th>Detail</th></tr></thead><tbody>${outcome.results.map((r) => `<tr><td>${esc(r.targetName ?? r.targetId)} · ${esc(r.targetId)}</td><td>${esc(r.status)}</td><td>${esc(r.message)}</td></tr>`).join('')}</tbody></table></div></div>`;
+              } catch (err) { closeModal(); toast(`${err.message} Check Roblox before retrying.`, 'error'); }
+            });
+          },
+        });
+      } catch (err) { toast(err.message, 'error'); }
+      finally { event.currentTarget.disabled = false; }
+    });
+  }
+  $('#incident-search').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const from = new Date($('#incident-from').value), to = new Date($('#incident-to').value);
+    if (Number.isNaN(from.getTime()) || Number.isNaN(to.getTime())) return toast('Choose valid dates', 'error');
+    const btn = $('#incident-search button[type="submit"]');
+    btn.disabled = true;
+    try {
+      const res = await api(`/api/groups/${groupId}/incident/search`, { method: 'POST', body: { actorId: Number($('#incident-actor').value), since: from.toISOString(), until: to.toISOString() } });
+      token = res.token; roles = res.roles; page = res;
+      $('#incident-results').innerHTML = '';
+      renderPage();
+    } catch (err) { toast(err.message, 'error'); }
+    finally { btn.disabled = false; }
+  });
+}
+
+// ---------------------------------------------------------------------------
 // Members
 // ---------------------------------------------------------------------------
 async function renderMembers() {
@@ -734,6 +835,7 @@ async function renderRanking() {
     <div class="grid grid-2">
       <div class="card">
         <h3>Bulk rank</h3>
+        <div class="danger-box">Warning: setting a rank replaces a member’s other roles. For role removals, use Raid recovery instead.</div>
         <p class="muted small">Paste usernames or user IDs (one per line, or comma separated).</p>
         <div class="field" style="margin-top:12px">
           <textarea id="bulk-users" rows="6" placeholder="Builderman&#10;1234567"></textarea>
@@ -795,6 +897,7 @@ function openRankDialog(users, label) {
     title: `Rank ${label || 'user'}`,
     bodyHtml: `
       <div class="field">
+        <div class="danger-box">Setting a rank replaces the member’s other roles.</div>
         <label>New rank</label>
         <select id="rd-role">${state.roles
           .filter((r) => r.rank > 0)
@@ -895,6 +998,7 @@ async function renderProtection() {
     <form id="policy-form" class="stack" style="max-width:820px">
       <div class="card">
         <h3>Response mode</h3>
+        <div class="danger-box">Automatic rank reverts can replace and remove a member’s other roles. Use alert mode for multi-role groups.</div>
         <p class="muted small">What the bot does when it detects abuse.</p>
         <div class="row" style="margin-top:12px">
           ${['off', 'alert', 'revert']

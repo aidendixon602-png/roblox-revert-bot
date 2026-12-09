@@ -140,10 +140,10 @@ function extractRobloxError(data, status) {
 
 const ID_KEYS = ['TargetId', 'UserId', 'TargetUserId', 'MemberId', 'userid'];
 const NAME_KEYS = ['TargetName', 'UserName', 'Username', 'TargetUserName', 'MemberName'];
-const OLD_ROLE_KEYS = ['OldRoleName', 'PreviousRoleName', 'OldRole'];
-const NEW_ROLE_KEYS = ['NewRoleName', 'RoleName', 'NewRole'];
-const OLD_ROLE_ID_KEYS = ['OldRoleId', 'PreviousRoleId'];
-const NEW_ROLE_ID_KEYS = ['NewRoleId', 'RoleId'];
+const OLD_ROLE_KEYS = ['OldRoleName', 'OldRoleSetName', 'PreviousRoleName', 'OldRole'];
+const NEW_ROLE_KEYS = ['NewRoleName', 'NewRoleSetName', 'RoleName', 'NewRole'];
+const OLD_ROLE_ID_KEYS = ['OldRoleId', 'OldRoleSetId', 'PreviousRoleId'];
+const NEW_ROLE_ID_KEYS = ['NewRoleId', 'NewRoleSetId', 'RoleId'];
 const JOINED_KEYS = ['TargetJoinedAt', 'JoinedAt', 'MemberJoinDate'];
 
 function pick(desc, keys) {
@@ -334,6 +334,21 @@ export class GroupApi {
     return null;
   }
 
+  /** Find memberships by user ID. Never guess the opaque membership resource ID. */
+  async findMemberships(userIds) {
+    if (!this.apiKey) throw new RobloxError('Open Cloud API key required');
+    const found = new Map();
+    for (const id of new Set(userIds.map(Number))) {
+      const url = new URL(`${this.base.apis}/cloud/v2/groups/${this.groupId}/memberships`);
+      url.searchParams.set('maxPageSize', '100');
+      url.searchParams.set('filter', `user == 'users/${id}'`);
+      const page = await request(url.toString(), { apiKey: this.apiKey });
+      const match = (page?.groupMemberships ?? []).find((m) => m.user === `users/${id}`);
+      if (match) found.set(id, match);
+    }
+    return found;
+  }
+
   async countCloudMemberships(maxPages = 3) {
     if (!this.apiKey) return null;
     let pageToken;
@@ -382,6 +397,22 @@ export class GroupApi {
       'No write credentials for this group. Add a Roblox Open Cloud API key (group:write) or a .ROBLOSECURITY cookie.',
       { status: 401 },
     );
+  }
+
+  /** Add one role without replacing a member's other roles. */
+  async assignRole(membership, roleId) {
+    if (!this.apiKey) throw new RobloxError('Role recovery requires an Open Cloud API key.', { status: 401 });
+    const path = String(membership?.path ?? membership?.name ?? '');
+    const match = new RegExp(`^groups/${this.groupId}/memberships/([A-Za-z0-9_-]+)$`).exec(path);
+    if (!match || !Number.isSafeInteger(Number(roleId)) || Number(roleId) <= 0) {
+      throw new RobloxError('Invalid membership or role; no change made.');
+    }
+    return request(`${this.base.apis}/cloud/v2/${path}:assignRole`, {
+      method: 'POST', apiKey: this.apiKey,
+      body: { role: `groups/${this.groupId}/roles/${Number(roleId)}` },
+      // A timeout is ambiguous. Do not automatically retry a write.
+      retries: 0,
+    });
   }
 
   /** Kick a member. Open Cloud has no kick endpoint yet, so a cookie is required. */
@@ -456,13 +487,14 @@ export class GroupApi {
    * Audit log. Prefers the Open Cloud legacy-groups route (API key capable),
    * then falls back to the cookie-authenticated endpoint.
    */
-  async fetchAuditLog({ limit = 100, cursor, actionType, sortOrder = 'Desc' } = {}) {
+  async fetchAuditLog({ limit = 100, cursor, actionType, userId, sortOrder = 'Desc' } = {}) {
     const build = (base) => {
       const url = new URL(`${base}/legacy-groups/v1/groups/${this.groupId}/audit-log`);
       url.searchParams.set('limit', String(limit));
       url.searchParams.set('sortOrder', sortOrder);
       if (cursor) url.searchParams.set('cursor', cursor);
       if (actionType) url.searchParams.set('actionType', actionType);
+      if (userId) url.searchParams.set('userId', String(userId));
       return url.toString();
     };
 
