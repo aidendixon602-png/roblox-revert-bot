@@ -261,3 +261,37 @@ tests/               node:test suites + mock Roblox
 ## License
 
 MIT
+
+## Raid recovery (reviewed role assignment)
+
+Roblox now supports multiple roles per member. **The older Ranking, rank
+revert, panic revert, and automatic rank-revert features use a set-role API
+that can remove a member's other roles. Do not use them for multi-role recovery.**
+Roblox documents this behavior in its [multiple-roles announcement](https://devforum.roblox.com/t/level-up-your-community-assign-multiple-roles-per-member/4525605).
+
+Use **Raid recovery** instead to review an actor's history one page at a time:
+
+1. Add the group with a user-owned Open Cloud API key that can read the audit
+   log and assign the relevant role. Get the actor's numeric user ID, and enter
+   the incident start and end times in your local timezone.
+2. Search, and compare each entry with Roblox's audit log. Select only targets
+   you have independently verified should receive the chosen role. Audit action
+   names and fields vary; this tool does **not** infer that a selected event
+   removed the role or that a later removal was illegitimate. Display names are
+   not reliable identifiers; use user IDs. No entries are preselected.
+3. Choose the role, preview up to 25 targets, review every entry and type
+   `RESTORE` to add that role. This is a real write, regardless of the policy's
+   dry-run setting. It uses Open Cloud `:assignRole`, not the old role-replacing
+   PATCH. Check the individual results and verify in Roblox. The API key owner
+   must have sufficient permissions and role hierarchy.
+4. Repeat for the rest of the current page, then load the next older page.
+   Search sessions and previews expire; start over if needed. The tool only
+   searches pages Roblox returns, so it cannot guarantee complete history.
+   Memberships are looked up by user ID; missing members are skipped rather
+   than guessed. A timeout can have an unknown outcome:
+   verify in Roblox before retrying. Results are recorded in the local reverts
+   log. Importing history does not trigger the live monitor's automation.
+
+Do not share API keys or cookies. Credentials remain unencrypted in the local
+SQLite database; protect that database and the computer it runs on. This flow
+has offline mock tests but has not been tested against a live Roblox group.

@@ -95,7 +95,7 @@ a { color: var(--accent); text-decoration: none; }
 .brand p { margin: 0; }
 
 .group-picker { display: grid; gap: 6px; padding: 0 4px; }
-.group-picker select, select, input[type="text"], input[type="number"], input[type="password"], textarea, input[type="url"] {
+.group-picker select, select, input[type="text"], input[type="number"], input[type="password"], textarea, input[type="url"], input[type="datetime-local"] {
   width: 100%; background: var(--bg); border: 1px solid var(--line); border-radius: 8px;
   color: var(--text); padding: 8px 10px; font-size: 13px; outline: none; font-family: inherit;
 }
