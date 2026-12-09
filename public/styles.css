@@ -264,3 +264,57 @@ kbd { font-family: var(--mono); font-size: 11px; border: 1px solid var(--line); 
   border: 1px solid rgba(240, 82, 82, 0.35); background: rgba(240, 82, 82, 0.08);
   border-radius: 8px; padding: 10px 12px; font-size: 12.5px; color: #ffabab;
 }
+
+/* Responsive dashboard and iOS safe areas */
+.menu-btn, .nav-backdrop { display: none; }
+.sidebar { overflow-y: auto; }
+.main, .view, .card, .grid > *, .stack > *, .row > *, .row-between > * { min-width: 0; }
+.card, .alert-item, .warn-box, .danger-box { overflow-wrap: anywhere; }
+.table-wrap { max-width: 100%; -webkit-overflow-scrolling: touch; }
+button, a, input, select, textarea { -webkit-tap-highlight-color: transparent; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+.switch input { display: block; position: absolute; opacity: 0; width: 1px; height: 1px; }
+.switch input:focus-visible + .track { outline: 2px solid var(--accent); outline-offset: 2px; }
+
+@media (max-width: 800px) {
+  body.nav-open { overflow: hidden; }
+  .app { display: block; min-height: 100vh; min-height: 100dvh; }
+  .sidebar {
+    display: none; position: fixed; z-index: 101; top: 0; left: 0;
+    width: min(320px, calc(100vw - 48px)); height: 100vh; height: 100dvh;
+    padding: max(16px, env(safe-area-inset-top)) 16px max(16px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+    box-shadow: var(--shadow); overscroll-behavior: contain;
+  }
+  .menu-open .sidebar { display: flex; }
+  .nav-backdrop { position: fixed; inset: 0; z-index: 100; border: 0; background: rgba(0, 0, 0, .65); }
+  .menu-open .nav-backdrop { display: block; }
+  .nav a { min-height: 44px; }
+  .menu-btn { display: inline-flex; flex: none; min-width: 44px; min-height: 44px; font-size: 20px; padding: 6px; }
+  .topbar { position: relative; gap: 10px; padding: max(12px, env(safe-area-inset-top)) max(14px, env(safe-area-inset-right)) 12px max(14px, env(safe-area-inset-left)); flex-wrap: wrap; }
+  .page-heading { flex: 1; }
+  .topbar-actions { width: 100%; }
+  .topbar-actions .btn { flex: 1; }
+  .view { padding: 16px max(14px, env(safe-area-inset-right)) max(32px, env(safe-area-inset-bottom)) max(14px, env(safe-area-inset-left)); }
+  .btn { min-height: 44px; }
+  select, input, textarea, .login-card input { font-size: 16px !important; }
+  select, input:not([type="checkbox"]), textarea { min-height: 44px; }
+  .filters input, .filters select { flex: 1 1 140px; max-width: 100%; }
+  .filters .spacer { display: none; }
+  .filters .btn { flex: 1 1 auto; }
+  .modal-root { padding: max(12px, env(safe-area-inset-top)) max(12px, env(safe-area-inset-right)) max(12px, env(safe-area-inset-bottom)) max(12px, env(safe-area-inset-left)); }
+  .modal { max-height: 86vh; max-height: min(86dvh, 100%); }
+  .modal-body { min-height: 0; overscroll-behavior: contain; }
+  .modal-foot { flex-wrap: wrap; }
+  .modal-foot .btn { flex: 1 1 auto; }
+  .toast-host { top: max(12px, env(safe-area-inset-top)); left: max(12px, env(safe-area-inset-left)); right: max(12px, env(safe-area-inset-right)); }
+  .toast { max-width: none; }
+  .login-view { min-height: 100dvh; padding: max(20px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right)) max(20px, env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left)); }
+  .login-card { padding: 22px; }
+}
+@media (max-width: 420px) {
+  .grid-4 { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .card { padding: 14px; }
+  .card .value { font-size: 22px; }
+  .alert-item { grid-template-columns: 4px minmax(0, 1fr); }
+  .alert-item .when { grid-column: 2; }
+}
