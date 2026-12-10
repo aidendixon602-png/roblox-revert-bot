@@ -505,7 +505,7 @@ async function renderAudit() {
     e.target.textContent = 'Pulling…';
     try {
       const res = await api(`/api/groups/${state.groupId}/audit/pull`, { method: 'POST' });
-      toast(`Pulled audit log — ${res.total} total actions`, 'success');
+      toast(res.readOnlyFallback ? `Pulled ${res.total} actions with cookie; auto-reverts are paused.` : `Pulled audit log — ${res.total} total actions`, res.readOnlyFallback ? 'error' : 'success');
       renderAudit();
     } catch (err) {
       toast(err.message, 'error');
@@ -734,7 +734,7 @@ async function renderIncident() {
     const host = $('#incident-page');
     host.innerHTML = `
       <div class="card stack">
-        ${canRestoreRoles ? '' : '<div class="warn-box">Cookie-only search is read-only. Adding roles without replacing other roles requires an Open Cloud API key.</div>'}
+        ${canRestoreRoles ? '' : '<div class="warn-box">This search is read-only because the Open Cloud key is missing or rejected. Public roles may omit private roles. Adding roles without replacing other roles requires a valid key.</div>'}
         <div><h3>Review this page</h3><p class="muted small">Select only entries you verified. Up to 25 different targets per batch. Names may be display names; user IDs identify the account.</p></div>
         <div class="table-wrap"><table><thead><tr><th>Select</th><th>When</th><th>Target / ID</th><th>Action</th><th>Details</th></tr></thead><tbody>
         ${page.entries.length ? page.entries.map((e) => `<tr>
@@ -892,7 +892,7 @@ async function renderMembers() {
     e.target.textContent = 'Syncing…';
     try {
       const res = await api(`/api/groups/${state.groupId}/sync`, { method: 'POST', body: {} });
-      toast(`Synced ${res.members} member(s) and ${res.roles} role(s)`, 'success');
+      toast(res.readOnlyFallback ? `Synced ${res.members} member(s) using public roles; private roles may be missing.` : `Synced ${res.members} member(s) and ${res.roles} role(s)`, res.readOnlyFallback ? 'error' : 'success');
       await load();
     } catch (err) {
       toast(err.message, 'error');

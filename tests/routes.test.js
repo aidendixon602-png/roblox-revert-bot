@@ -74,7 +74,10 @@ test('clearing the invalid key enables public roles, cookie audits and alert-onl
   mockRoblox.state.auditEntries = [{ actor: { user: { userId: 10, username: 'Actor' } }, actionType: 'ChangeRank', description: { TargetId: 2 }, created: new Date().toISOString() }];
   ctx.store.upsertGroup({ id: 555, policy: { mode: 'revert', dryRun: false } });
   try {
-    assert.equal((await api('/api/groups/555/sync', { method: 'POST', body: {} })).status, 500);
+    const fallbackSync = await api('/api/groups/555/sync', { method: 'POST', body: {} });
+    assert.equal(fallbackSync.status, 200);
+    assert.equal((await fallbackSync.json()).readOnlyFallback, true);
+    assert.equal(ctx.store.getGroup(555).apiKey, 'test-key', 'fallback never deletes credentials');
     const denied = await fetch(`${origin}/api/groups/555`, { method: 'PATCH', headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: 'https://evil.example' }, body: JSON.stringify({ apiKey: null, policy: { mode: 'alert' } }) });
     assert.equal(denied.status, 403);
     assert.equal(ctx.store.getGroup(555).apiKey, 'test-key');

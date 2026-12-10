@@ -192,6 +192,33 @@ test('cookie-only history search pages and archives matches but cannot preview o
   }
 });
 
+test('rejected key with a cookie can search history, but the search cannot execute roles', async () => {
+  mock.state.auditEntries = [entry(1, 0)];
+  mock.state.roleReadStatus = 401;
+  mock.state.auditKeyStatus = 401;
+  mock.state.auditCalls = [];
+  app.store.upsertGroup({ id: 555, apiKey: 'invalid-key', cookie: 'test-cookie' });
+  const writes = mock.state.roleWriteAttempts;
+  try {
+    const res = await call(`${root}/search`, { actorId: 10, since, until });
+    assert.equal(res.status, 200);
+    const page = await res.json();
+    assert.equal(page.entries[0].targetId, 1);
+    assert.equal(page.canRestoreRoles, false);
+    assert.ok(mock.state.auditCalls.every((r) => !r.cloudAudit && r.cookie && !r.apiKey));
+    const preview = await call(`${root}/${page.token}/preview`, { roleId: 3, indexes: [0] });
+    assert.equal(preview.status, 400);
+    assert.equal(mock.state.roleWriteAttempts, writes);
+    mock.state.roleReadStatus = 0;
+    app.store.upsertGroup({ id: 555, apiKey: 'test-key' });
+    assert.equal((await call(`${root}/${page.token}/preview`, { roleId: 3, indexes: [0] })).status, 400, 'a read-only session cannot be upgraded without re-searching');
+  } finally {
+    mock.state.roleReadStatus = 0;
+    mock.state.auditKeyStatus = 0;
+    app.store.upsertGroup({ id: 555, apiKey: 'test-key', cookie: null });
+  }
+});
+
 test('removing the key invalidates an already prepared role preview', async () => {
   mock.state.auditEntries = [entry(1, 0)];
   const first = await (await call(`${root}/search`, { actorId: 10, since, until })).json();

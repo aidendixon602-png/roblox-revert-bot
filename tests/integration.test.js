@@ -140,6 +140,47 @@ test('role refresh failures report the real cause and halt polling until roles a
   }
 });
 
+test('invalid key with an audit cookie falls back to reads without automatic reverts', async () => {
+  const { store } = makeStore();
+  store.upsertGroup({ id: 555, cookie: 'test-cookie', policy: { mode: 'revert', dryRun: false, protectedRank: 200 } });
+  store.replaceRoles(555, [...mock.ROLES, { id: 9999, name: 'Previously cached private role', rank: 100 }]);
+  const monitor = new Monitor({ store });
+  mockRoblox.state.auditEntries = [auditEntry({ actionType: 'ChangeRank', actorId: 10, actorName: 'Actor', targetId: 42, targetName: 'Member', oldRole: 'Member', newRole: 'Admin' })];
+  mockRoblox.state.roleReadStatus = 401;
+  mockRoblox.state.auditKeyStatus = 401;
+  mockRoblox.state.auditCalls = [];
+  mockRoblox.state.rankCalls = [];
+  try {
+    await monitor.tick();
+    assert.ok(mockRoblox.state.auditCalls.length > 0);
+    assert.ok(mockRoblox.state.auditCalls.every((call) => !call.cloudAudit && call.cookie && !call.apiKey), 'fallback audit pages use only the cookie');
+    assert.equal(store.listActions(555).total, 1);
+    assert.match(store.getGroup(555).lastError, /auto-reverts paused/);
+    assert.equal(store.getGroup(555).policy.mode, 'revert', 'saved policy is not silently changed');
+    assert.ok(store.listRoles(555).some((r) => r.role_id === 9999), 'private role cache is not replaced by public data');
+    assert.equal(mockRoblox.state.rankCalls.length, 0, 'no automatic rank write');
+    assert.equal(store.listReverts({ groupId: 555 }).length, 0);
+    mockRoblox.state.emptyRoles = true;
+    await monitor.tick();
+    assert.match(store.getGroup(555).lastError, /Roblox returned no roles/);
+    assert.equal(mockRoblox.state.rankCalls.length, 0);
+    mockRoblox.state.emptyRoles = false;
+    mockRoblox.state.roleReadStatus = 403;
+    await monitor.tick();
+    assert.match(store.getGroup(555).lastError, /auto-reverts paused/);
+    mockRoblox.state.auditCookieStatus = 401;
+    await monitor.tick();
+    assert.match(store.getGroup(555).lastError, /Invalid cookie/);
+    assert.equal(mockRoblox.state.rankCalls.length, 0);
+  } finally {
+    mockRoblox.state.auditCookieStatus = 0;
+    mockRoblox.state.auditKeyStatus = 0;
+    mockRoblox.state.roleReadStatus = 0;
+    mockRoblox.state.emptyRoles = false;
+    monitor.stop(); store.close();
+  }
+});
+
 test('polling is idempotent (no duplicate rows)', async () => {
   const { store } = makeStore();
   mockRoblox.state.auditEntries = [
