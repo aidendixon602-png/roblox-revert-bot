@@ -157,6 +157,55 @@ test('deleting a group removes its recovery archive and draft only', () => {
   assert.ok(app.store.listIncidentArchive(555).total > 0);
 });
 
+test('cookie-only history search pages and archives matches but cannot preview or execute role changes', async () => {
+  mock.state.auditEntries = Array.from({ length: 101 }, (_, i) => entry(i + 1, i));
+  const writeCount = mock.state.roleWriteAttempts;
+  app.store.upsertGroup({ id: 555, apiKey: null, cookie: 'test-cookie' });
+  mock.state.auditCalls = [];
+  mock.state.publicRoleRequests = [];
+  try {
+    let res = await call(`${root}/search`, { actorId: 10, since, until });
+    assert.equal(res.status, 200);
+    const page = await res.json();
+    assert.equal(page.canRestoreRoles, false);
+    assert.equal(page.entries.length, 100);
+    assert.equal(page.hasNext, true);
+    assert.equal(mock.state.publicRoleRequests.at(-1).cookie, false, 'public roles do not receive the cookie');
+    assert.equal(mock.state.publicRoleRequests.at(-1).apiKey, false);
+    assert.ok(mock.state.auditCalls.every((r) => !r.cloudAudit && r.cookie && !r.apiKey));
+    assert.equal((await call(`${root}/${page.token}/next`, {})).status, 200);
+    assert.ok(app.store.listIncidentArchive(555).total >= 101);
+    res = await call(`${root}/${page.token}/preview`, { roleId: 3, indexes: [0] });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /Open Cloud API key/);
+    assert.equal(mock.state.roleWriteAttempts, writeCount);
+    mock.state.auditCookieStatus = 401;
+    res = await call(`${root}/search`, { actorId: 10, since, until });
+    assert.notEqual(res.status, 200, 'bad cookie must not be reported as a successful search');
+    mock.state.auditCookieStatus = 0;
+    app.store.upsertGroup({ id: 555, cookie: null });
+    res = await call(`${root}/search`, { actorId: 10, since, until });
+    assert.equal(res.status, 400);
+  } finally {
+    mock.state.auditCookieStatus = 0;
+    app.store.upsertGroup({ id: 555, apiKey: 'test-key', cookie: null });
+  }
+});
+
+test('removing the key invalidates an already prepared role preview', async () => {
+  mock.state.auditEntries = [entry(1, 0)];
+  const first = await (await call(`${root}/search`, { actorId: 10, since, until })).json();
+  const preview = await (await call(`${root}/${first.token}/preview`, { roleId: 3, indexes: [0] })).json();
+  const writes = mock.state.roleWriteAttempts;
+  app.store.upsertGroup({ id: 555, apiKey: null, cookie: 'test-cookie' });
+  try {
+    const res = await call(`${root}/${first.token}/execute`, { previewId: preview.previewId, confirmation: 'RESTORE' });
+    assert.equal(res.status, 400);
+    assert.match((await res.json()).error, /no change was made/);
+    assert.equal(mock.state.roleWriteAttempts, writes);
+  } finally { app.store.upsertGroup({ id: 555, apiKey: 'test-key', cookie: null }); }
+});
+
 test('saved recovery data survives an application restart while previews expire', async () => {
   mock.state.auditEntries = [entry(1, 0)];
   const before = await (await call(`${root}/search`, { actorId: 10, since, until })).json();

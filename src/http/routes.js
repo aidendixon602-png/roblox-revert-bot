@@ -199,6 +199,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     await check('Audit log', async () => `${(await api.fetchAuditLog({ limit: 10 })).entries.length} entries`);
     await check('Member list', async () => `${(await api.listMembersPage()).members.length} sampled`);
     if (group.apiKey) await check('Open Cloud key', async () => ((await api.countCloudMemberships(1)) ? 'reachable' : 'reachable'));
+    else results.push({ label: 'Open Cloud key', ok: null, detail: 'Not configured; additive role recovery requires a key' });
     sendJson(ctx.res, 200, { results, canWrite: api.canWriteCloud || api.canCookie });
   });
 

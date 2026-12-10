@@ -4,8 +4,8 @@
 //   * public      – no credentials, read-only group info/roles/members
 //   * apiKey      – Roblox Open Cloud API key ("x-api-key"), required for
 //                   group writes on apis.roblox.com and the audit log
-//   * cookie      – .ROBLOSECURITY value; only used for endpoints that have
-//                   no Open Cloud equivalent yet (legacy kick, rejoin)
+//   * cookie      – .ROBLOSECURITY value for legacy audit and legacy actions
+//                   (including kick/rejoin); additive roles require Open Cloud
 import { config } from '../config.js';
 import { sleep } from '../util.js';
 

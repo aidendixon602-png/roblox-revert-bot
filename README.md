@@ -74,8 +74,19 @@ Roblox has no Open Cloud endpoint for kicking a member, and no way to un-kick on
 bot to be able to kick raid accounts or restore kicked members, add a **bot account's**
 `.ROBLOSECURITY` cookie and make sure that account has kick permission in the group.
 
-The cookie is stored in your local SQLite database and never sent to the browser. Only use it from
-a host you control, and never commit it.
+The cookie can also authenticate legacy audit-log reads when Roblox permits it;
+roles and member lists can be read from public endpoints. If a saved Open Cloud
+key is invalid and you prefer cookie-based reads, choose **Settings → Remove
+Open Cloud key**. This switches protection monitoring to alert-only to avoid automatic reverts
+when polling resumes. The separately configured join gate is unchanged and may
+still act if enabled. Test credentials afterward; a cookie may
+expire or lack the group's audit permission. Additive multi-role recovery still
+requires an Open Cloud key: do not use the legacy set-rank action for it, because
+that can replace a member's other roles.
+
+The cookie is an account session credential stored unencrypted in the local
+SQLite database and never sent to the browser. Only use it on a host you control,
+protect backups, and never share or commit it.
 
 ### 3. Pick a mode
 
@@ -303,7 +314,9 @@ Roblox documents this behavior in its [multiple-roles announcement](https://devf
 Use **Raid recovery** instead to review an actor's history one page at a time:
 
 1. Add the group with a user-owned Open Cloud API key that can read the audit
-   log and assign the relevant role. Get the actor's numeric user ID. Use the
+   log and assign the relevant role. Alternatively, a valid group-authorized
+   cookie can search the audit log in read-only mode; adding roles still requires
+   an Open Cloud key. Get the actor's numeric user ID. Use the
    current-time buttons or quick ranges (last hour, 24 hours, today, 7 days or
    30 days), or choose the incident start and end in your device's local time.
    The selected end minute is included in full.

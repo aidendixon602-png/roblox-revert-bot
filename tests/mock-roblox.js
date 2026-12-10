@@ -14,6 +14,8 @@ export const ROLES = [
 export function createMockRoblox({ groupId = 555 } = {}) {
   const state = {
     auditEntries: [],
+    auditCalls: [],
+    publicRoleRequests: [],
     rankCalls: [],
     assignCalls: [],
     unassignCalls: [],
@@ -40,6 +42,7 @@ export function createMockRoblox({ groupId = 555 } = {}) {
 
     // --- roles ---
     if (url.pathname === `/v1/groups/${groupId}/roles`) {
+      state.publicRoleRequests.push({ cookie: Boolean(req.headers.cookie), apiKey: Boolean(req.headers['x-api-key']) });
       return json(200, { roles: state.emptyRoles ? [] : ROLES });
     }
     if (url.pathname === `/cloud/v2/groups/${groupId}/roles`) {
@@ -55,9 +58,13 @@ export function createMockRoblox({ groupId = 555 } = {}) {
       });
     }
 
-    // --- audit log (Open Cloud path) ---
-    if (url.pathname === `/legacy-groups/v1/groups/${groupId}/audit-log`) {
-      if (!req.headers['x-api-key']) return json(401, { code: 'UNAUTHENTICATED', message: 'api key required' });
+    // --- audit log: Open Cloud key and legacy cookie paths ---
+    const cloudAudit = url.pathname === `/legacy-groups/v1/groups/${groupId}/audit-log`;
+    const cookieAudit = url.pathname === `/v1/groups/${groupId}/audit-log`;
+    if (cloudAudit || cookieAudit) {
+      state.auditCalls.push({ cloudAudit, cookie: Boolean(req.headers.cookie), apiKey: Boolean(req.headers['x-api-key']) });
+      if (cloudAudit && (!req.headers['x-api-key'] || state.auditKeyStatus)) return json(state.auditKeyStatus || 401, { message: 'Invalid API Key' });
+      if (cookieAudit && (!req.headers.cookie || state.auditCookieStatus)) return json(state.auditCookieStatus || 401, { message: 'Invalid cookie' });
       const limit = Number(url.searchParams.get('limit') ?? 100);
       const actor = url.searchParams.get('userId');
       const entries = actor ? state.auditEntries.filter((e) => String(e.actor?.user?.userId) === actor) : state.auditEntries;

@@ -212,8 +212,8 @@ function openAddGroup() {
       </div>
       <div class="field">
         <label>.ROBLOSECURITY cookie <span class="muted">(optional)</span></label>
-        <input id="ag-cookie" type="password" placeholder="only needed for kicking members" />
-        <span class="hint">Roblox has no Open Cloud kick endpoint. Store a bot account's cookie here only if you need kicks/rejoins. It is stored unencrypted in the local database and never sent to the browser.</span>
+        <input id="ag-cookie" type="password" placeholder="for legacy audit reads and kicking members" />
+        <span class="hint">A cookie can authenticate legacy audit reads and kicks. It is a sensitive account session, stored unencrypted on this server. Additive multi-role recovery requires an Open Cloud key.</span>
       </div>
       <div class="field">
         <label>Discord/Slack webhook <span class="muted">(optional)</span></label>
@@ -633,6 +633,7 @@ async function renderIncident() {
   let token = null;
   let roles = [];
   let page = null;
+  let canRestoreRoles = false;
   view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading saved recovery settings…</div>';
   let draft;
   let previousSaveFailed = false;
@@ -733,15 +734,16 @@ async function renderIncident() {
     const host = $('#incident-page');
     host.innerHTML = `
       <div class="card stack">
+        ${canRestoreRoles ? '' : '<div class="warn-box">Cookie-only search is read-only. Adding roles without replacing other roles requires an Open Cloud API key.</div>'}
         <div><h3>Review this page</h3><p class="muted small">Select only entries you verified. Up to 25 different targets per batch. Names may be display names; user IDs identify the account.</p></div>
         <div class="table-wrap"><table><thead><tr><th>Select</th><th>When</th><th>Target / ID</th><th>Action</th><th>Details</th></tr></thead><tbody>
         ${page.entries.length ? page.entries.map((e) => `<tr>
-          <td><input class="incident-select" type="checkbox" value="${e.index}" ${!e.targetId || e.processed ? 'disabled' : ''} aria-label="Select target ${esc(e.targetId ?? 'unavailable')}" /></td>
+          <td><input class="incident-select" type="checkbox" value="${e.index}" ${!canRestoreRoles || !e.targetId || e.processed ? 'disabled' : ''} aria-label="Select target ${esc(e.targetId ?? 'unavailable')}" /></td>
           <td>${esc(fmtDateTime(e.createdAt))}</td><td>${esc(e.targetName ?? 'Unknown')}<br><span class="mono">${esc(e.targetId ?? 'No user ID')}</span>${e.processed ? ' · processed' : ''}</td>
           <td>${esc(e.actionType)}</td><td>${esc(e.description ?? 'No details')}<br><span class="small muted">${esc(JSON.stringify(e.details ?? {}))}</span></td></tr>`).join('') : '<tr><td colspan="5">No matching entries on this page.</td></tr>'}
         </tbody></table></div>
         <div class="field"><label for="incident-role">Role to add to selected members</label><select id="incident-role"><option value="">Choose a role</option>${roles.filter((r) => r.rank > 1 && r.rank < 255).map((r) => `<option value="${r.id}">${esc(r.name)} (${r.rank})</option>`).join('')}</select></div>
-        <div class="row"><button class="btn btn-primary" id="incident-preview">Preview selected</button><button class="btn" id="incident-next" ${page.hasNext ? '' : 'disabled'}>Load older page →</button></div>
+        <div class="row"><button class="btn btn-primary" id="incident-preview" ${canRestoreRoles ? '' : 'disabled'}>Preview selected</button><button class="btn" id="incident-next" ${page.hasNext ? '' : 'disabled'}>Load older page →</button></div>
         <p class="muted small">Loading the next page replaces this page. Selected entries are not carried over.</p>
       </div>`;
     $('#incident-role').value = savedRoleId;
@@ -805,7 +807,7 @@ async function renderIncident() {
     try {
       await saveDraft();
       const res = await api(`/api/groups/${groupId}/incident/search`, { method: 'POST', body: { actorId, since: from.toISOString(), until: new Date(to.getTime() + 59_999).toISOString() } });
-      token = res.token; roles = res.roles; page = res;
+      token = res.token; roles = res.roles; page = res; canRestoreRoles = res.canRestoreRoles;
       $('#incident-results').innerHTML = '';
       renderPage();
     } catch (err) { toast(err.message, 'error'); }
@@ -1384,11 +1386,11 @@ async function renderSettings() {
           <div class="field">
             <label>Open Cloud API key ${group.hasApiKey ? '<span class="chip good">configured</span>' : '<span class="chip warning">missing</span>'}</label>
             <input id="s-key" type="password" placeholder="${group.hasApiKey ? '•••••••• (leave blank to keep)' : 'paste API key'}" />
-            <span class="hint">Needed for audit log + ranking. Scopes: group:read, group:write.</span>
+            <span class="hint">Optional for cookie-based audit reads. Required for additive multi-role recovery; the key must have the relevant Roblox permissions.</span>
           </div>
           <div class="field">
             <label>.ROBLOSECURITY ${group.hasCookie ? '<span class="chip good">configured</span>' : '<span class="chip">optional</span>'}</label>
-            <input id="s-cookie" type="password" placeholder="${group.hasCookie ? '•••••••• (leave blank to keep)' : 'only for kicks'}" />
+            <input id="s-cookie" type="password" placeholder="${group.hasCookie ? '•••••••• (leave blank to keep)' : 'cookie for legacy audit/kicks'}" />
           </div>
         </div>
         <div class="grid grid-2" style="margin-top:12px">
@@ -1404,6 +1406,7 @@ async function renderSettings() {
         <div class="row" style="margin-top:14px">
           <button class="btn btn-primary" id="s-save">Save</button>
           <button class="btn" id="s-test">Test credentials</button>
+          ${group.hasApiKey ? '<button class="btn" id="s-remove-key">Remove Open Cloud key</button>' : ''}
           <button class="btn" id="s-testhook">Test webhook</button>
         </div>
         <div id="s-results" style="margin-top:14px"></div>
@@ -1474,6 +1477,18 @@ async function renderSettings() {
       }
     });
 
+    if (group.hasApiKey) $('#s-remove-key').addEventListener('click', async (e) => {
+      if (!confirm('Remove the saved Open Cloud key for this group? Protection monitoring will switch to alert-only; join gate settings are unchanged. Cookie-based audit reads can continue if the cookie works, but additive role recovery requires a valid Open Cloud key.')) return;
+      e.currentTarget.disabled = true;
+      try {
+        await api(`/api/groups/${group.id}`, { method: 'PATCH', body: { apiKey: null, policy: { mode: 'alert' } } });
+        const listedGroup = state.groups.find((item) => item.id === group.id);
+        if (listedGroup) listedGroup.apiKey = null;
+        toast('Key removed; protection monitoring is now alert-only', 'success');
+        renderSettings();
+      } catch (err) { e.currentTarget.disabled = false; toast(err.message, 'error'); }
+    });
+
     $('#s-test').addEventListener('click', async (e) => {
       e.target.disabled = true;
       const host = $('#s-results');
@@ -1483,7 +1498,7 @@ async function renderSettings() {
         host.innerHTML = `<div class="table-wrap"><table><tbody>${res.results
           .map(
             (r) => `<tr><td>${esc(r.label)}</td><td>${
-              r.ok ? '<span class="chip good">ok</span>' : '<span class="chip bad">fail</span>'
+              r.ok === null ? '<span class="chip">not configured</span>' : r.ok ? '<span class="chip good">ok</span>' : '<span class="chip bad">fail</span>'
             }</td><td class="small muted">${esc(typeof r.detail === 'string' ? r.detail : JSON.stringify(r.detail))}</td></tr>`,
           )
           .join('')}</tbody></table></div>`;
