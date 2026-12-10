@@ -69,6 +69,39 @@ test('sync pulls roles and members into the cache', async () => {
   assert.ok(members.members.every((m) => typeof m.userId === 'number'));
 });
 
+test('clearing the invalid key enables public roles, cookie audits and alert-only monitoring', async () => {
+  mockRoblox.state.roleReadStatus = 401;
+  mockRoblox.state.auditEntries = [{ actor: { user: { userId: 10, username: 'Actor' } }, actionType: 'ChangeRank', description: { TargetId: 2 }, created: new Date().toISOString() }];
+  ctx.store.upsertGroup({ id: 555, policy: { mode: 'revert', dryRun: false } });
+  try {
+    assert.equal((await api('/api/groups/555/sync', { method: 'POST', body: {} })).status, 500);
+    const denied = await fetch(`${origin}/api/groups/555`, { method: 'PATCH', headers: { 'Content-Type': 'application/json', Cookie: cookie, Origin: 'https://evil.example' }, body: JSON.stringify({ apiKey: null, policy: { mode: 'alert' } }) });
+    assert.equal(denied.status, 403);
+    assert.equal(ctx.store.getGroup(555).apiKey, 'test-key');
+    let res = await api('/api/groups/555', { method: 'PATCH', body: { apiKey: null, policy: { mode: 'alert' } } });
+    assert.equal(res.status, 200);
+    assert.equal(ctx.store.getGroup(555).apiKey, null);
+    assert.equal(ctx.store.getGroup(555).cookie, 'test-cookie');
+    assert.equal(ctx.store.getGroup(555).policy.mode, 'alert');
+    res = await api('/api/groups/555/sync', { method: 'POST', body: {} });
+    assert.equal(res.status, 200);
+    const checks = await (await api('/api/groups/555/test', { method: 'POST', body: {} })).json();
+    assert.equal(checks.results.find((r) => r.label === 'Roles').ok, true);
+    assert.equal(checks.results.find((r) => r.label === 'Audit log').ok, true);
+    assert.equal(checks.results.find((r) => r.label === 'Open Cloud key').ok, null);
+    mockRoblox.state.auditCalls = [];
+    const beforeWrites = mockRoblox.state.rankCalls.length;
+    await ctx.monitor.pollGroup(ctx.store.getGroup(555));
+    assert.ok(mockRoblox.state.auditCalls.every((r) => !r.cloudAudit && r.cookie && !r.apiKey));
+    assert.equal(mockRoblox.state.rankCalls.length, beforeWrites);
+    assert.ok(ctx.store.listActions(555).total > 0);
+  } finally {
+    mockRoblox.state.roleReadStatus = 0;
+    mockRoblox.state.auditEntries = [];
+    ctx.store.upsertGroup({ id: 555, apiKey: 'test-key', policy: { mode: 'alert', dryRun: false } });
+  }
+});
+
 test('rank changes a single member through the mock API', async () => {
   mockRoblox.state.rankCalls = [];
   const res = await api('/api/groups/555/rank', {
