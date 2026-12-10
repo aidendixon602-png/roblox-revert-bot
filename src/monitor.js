@@ -65,20 +65,24 @@ export class Monitor {
 
     // Rank-based detection and remediation require current role data. A failed
     // refresh must not silently use missing or stale roles, or hide its cause.
-    let fresh;
+    let fresh, usedPublicFallback;
     try {
-      fresh = await api.getRoles();
+      ({ roles: fresh, usedPublicFallback } = await api.getReadableRoles());
     } catch (err) {
       throw new Error(`Role refresh failed: ${err.message}`);
     }
     if (!fresh.length) throw new Error('Role refresh failed: Roblox returned no roles');
-    this.store.replaceRoles(group.id, fresh);
-    const roles = this.store.listRoles(group.id).map((r) => ({ ...r, id: r.role_id }));
+    // A public fallback may omit private roles. Do not replace a complete cache
+    // with it or use it for automatic remediation.
+    if (!usedPublicFallback) this.store.replaceRoles(group.id, fresh);
+    const roles = usedPublicFallback ? fresh : this.store.listRoles(group.id).map((r) => ({ ...r, id: r.role_id }));
     const rolesById = rolesByRankMap(roles);
 
+    // Keep a fallback poll on the cookie consistently, including filtered pages.
+    const auditApi = usedPublicFallback ? new GroupApi({ ...group, apiKey: null }) : api;
     let page;
     try {
-      page = await api.fetchAuditLog({ limit: 100, sortOrder: 'Desc' });
+      page = await auditApi.fetchAuditLog({ limit: 100, sortOrder: 'Desc' });
     } catch (err) {
       this.store.updateGroupState(group.id, { lastError: err.message, lastPolledAt: new Date().toISOString() });
       throw err;
@@ -90,7 +94,7 @@ export class Monitor {
     const joinEntries = [];
     for (const actionType of JOIN_AUDIT_TYPES) {
       try {
-        const joinPage = await api.fetchAuditLog({ limit: 50, actionType, sortOrder: 'Desc' });
+        const joinPage = await auditApi.fetchAuditLog({ limit: 50, actionType, sortOrder: 'Desc' });
         joinEntries.push(...joinPage.entries);
       } catch (err) {
         logger.debug(`Group ${group.id}: ${actionType} audit page unavailable (${err.message})`);
@@ -98,7 +102,10 @@ export class Monitor {
     }
     page.entries.push(...joinEntries);
 
-    const hydrated = this.store.getGroup(group.id);
+    const storedGroup = this.store.getGroup(group.id);
+    const hydrated = usedPublicFallback && storedGroup.policy.mode === 'revert'
+      ? { ...storedGroup, policy: { ...storedGroup.policy, mode: 'alert' } }
+      : storedGroup;
     const newEntries = [];
     for (const entry of page.entries) {
       const id = this.store.insertAction(group.id, entry);
@@ -138,8 +145,9 @@ export class Monitor {
 
     this.store.updateGroupState(group.id, {
       lastPolledAt: new Date().toISOString(),
-      lastError: null,
+      lastError: usedPublicFallback ? 'Open Cloud key rejected; using public roles and cookie audit. Protection auto-reverts paused. Private roles may be missing.' : null,
     });
+    return { readOnlyFallback: usedPublicFallback };
   }
 
   async handleEntry({ group, entry, rolesById, ownerId }) {

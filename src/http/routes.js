@@ -195,7 +195,10 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
       }
     };
     await check('Group info (public)', async () => (await api.getGroupInfo())?.name ?? 'ok');
-    await check('Roles', async () => `${(await api.getRoles()).length} roles`);
+    await check('Roles', async () => {
+      const result = await api.getReadableRoles();
+      return `${result.roles.length} roles${result.usedPublicFallback ? ' (public fallback; private roles may be missing)' : ''}`;
+    });
     await check('Audit log', async () => `${(await api.fetchAuditLog({ limit: 10 })).entries.length} entries`);
     await check('Member list', async () => `${(await api.listMembersPage()).members.length} sampled`);
     if (group.apiKey) await check('Open Cloud key', async () => ((await api.countCloudMemberships(1)) ? 'reachable' : 'reachable'));
@@ -206,8 +209,9 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
   r.post('/api/groups/:id/sync', requireAuth, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     const api = new GroupApi(group);
-    const roles = await api.getRoles();
-    store.replaceRoles(group.id, roles);
+    const { roles, usedPublicFallback } = await api.getReadableRoles();
+    if (!roles.length) throw new HttpError(502, 'Roblox returned no roles');
+    if (!usedPublicFallback) store.replaceRoles(group.id, roles);
     let cursor = null;
     let count = 0;
     const maxPages = Number(ctx.query.get('pages') ?? 20);
@@ -222,7 +226,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
       cursor = next;
       if (!cursor) break;
     }
-    sendJson(ctx.res, 200, { ok: true, roles: roles.length, members: count, complete: !cursor });
+    sendJson(ctx.res, 200, { ok: true, roles: roles.length, members: count, complete: !cursor, readOnlyFallback: usedPublicFallback });
   });
 
   // ---- roles ----
@@ -326,9 +330,9 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
 
   r.post('/api/groups/:id/audit/pull', requireAuth, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
-    await monitor.pollGroup(group);
+    const result = await monitor.pollGroup(group);
     const { total } = store.listActions(group.id, { limit: 1 });
-    sendJson(ctx.res, 200, { ok: true, total });
+    sendJson(ctx.res, 200, { ok: true, total, readOnlyFallback: result?.readOnlyFallback ?? false });
   });
 
   // Persist harmless form values per group; never persist executable previews.

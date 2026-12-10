@@ -28,19 +28,22 @@ export class IncidentRecovery {
     this.prune();
     if (this.sessions.size >= MAX_SESSIONS) throw new HttpError(429, 'Too many recovery sessions; try again later');
     const s = { groupId: group.id, owner, actorId: Number(actorId), from, to, expires: Date.now() + TTL, cursor: null, entries: [], processed: new Set() };
-    const roles = await new GroupApi(group).getRoles();
+    const { roles, usedPublicFallback } = await new GroupApi(group).getReadableRoles();
     if (!roles.length) throw new HttpError(400, 'Could not retrieve group roles');
-    this.store.replaceRoles(group.id, roles);
+    s.readOnly = usedPublicFallback || !group.apiKey;
+    s.useCookieForAudit = usedPublicFallback;
+    if (!usedPublicFallback) this.store.replaceRoles(group.id, roles);
     const page = await this.loadPage(group, s);
     const token = randomToken(24);
     this.sessions.set(token, s);
-    return { token, canRestoreRoles: Boolean(group.apiKey), roles: roles.map(({ id, name, rank }) => ({ id, name, rank })), ...page };
+    return { token, canRestoreRoles: !s.readOnly, roles: roles.map(({ id, name, rank }) => ({ id, name, rank })), ...page };
   }
   async loadPage(group, s) {
     if (s.busy) throw new HttpError(409, 'Recovery is already running');
     s.busy = true;
     try {
-      const page = await new GroupApi(group).fetchAuditLog({ limit: 100, cursor: s.cursor, userId: s.actorId, sortOrder: 'Desc' });
+      const auditGroup = s.useCookieForAudit ? { ...group, apiKey: null } : group;
+      const page = await new GroupApi(auditGroup).fetchAuditLog({ limit: 100, cursor: s.cursor, userId: s.actorId, sortOrder: 'Desc' });
       // Never infer target users from display names, or trust server-side actor filtering alone.
       s.entries = page.entries.filter((e) => {
         const actualTime = Date.parse(e.raw?.created ?? e.raw?.Created ?? e.raw?.createdAt);
@@ -62,7 +65,7 @@ export class IncidentRecovery {
   preview(group, owner, token, { indexes, roleId }) {
     const s = this.get(token, group.id, owner);
     if (s.busy) throw new HttpError(409, 'Recovery is already running');
-    if (!group.apiKey) throw new HttpError(400, 'Add an Open Cloud API key to preview additive role recovery; cookie-only searches are read-only');
+    if (s.readOnly || !group.apiKey) throw new HttpError(400, 'Add a valid Open Cloud API key and search again to preview additive role recovery; cookie-only searches are read-only');
     if (!Array.isArray(indexes) || !indexes.length || indexes.length > BATCH || new Set(indexes).size !== indexes.length || indexes.some((i) => !Number.isInteger(i) || i < 0 || i >= s.entries.length)) throw new HttpError(400, `Select 1–${BATCH} entries from this page`);
     const role = this.store.listRoles(group.id).find((r) => r.role_id === Number(roleId));
     if (!role || role.rank <= 1 || role.rank >= 255) throw new HttpError(400, 'Choose an assignable role');
@@ -76,7 +79,7 @@ export class IncidentRecovery {
   async execute(group, owner, token, { previewId, confirmation }) {
     const s = this.get(token, group.id, owner);
     if (s.busy) throw new HttpError(409, 'Recovery is already running');
-    if (!group.apiKey) { s.preview = null; throw new HttpError(400, 'Add an Open Cloud API key to restore roles; no change was made'); }
+    if (s.readOnly || !group.apiKey) { s.preview = null; throw new HttpError(400, 'Add an Open Cloud API key to restore roles; no change was made'); }
     const plan = s.preview;
     if (!plan || plan.id !== previewId || plan.expires < Date.now() || confirmation !== 'RESTORE') throw new HttpError(400, 'Preview expired or confirmation missing');
     s.preview = null; // single-use, even if a request is repeated

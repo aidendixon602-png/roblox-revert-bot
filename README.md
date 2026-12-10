@@ -75,7 +75,15 @@ bot to be able to kick raid accounts or restore kicked members, add a **bot acco
 `.ROBLOSECURITY` cookie and make sure that account has kick permission in the group.
 
 The cookie can also authenticate legacy audit-log reads when Roblox permits it;
-roles and member lists can be read from public endpoints. If a saved Open Cloud
+roles and member lists can be read from public endpoints. If an Open Cloud key is
+rejected with HTTP 401/403 and a cookie is configured, read-only member sync,
+audit polling, and incident searches automatically use public roles and the
+cookie where needed. Public roles may omit private roles; the existing role cache
+is preserved. Automatic protection reverts are paused for that fallback poll;
+actions recorded during it are not automatically retried when the key works again,
+so review them manually. The separately configured join gate is unchanged and may
+still perform its configured actions. The bot does not change the saved key or
+policy, and a healthy key restores normal behavior for future polls. If a saved Open Cloud
 key is invalid and you prefer cookie-based reads, choose **Settings → Remove
 Open Cloud key**. This switches protection monitoring to alert-only to avoid automatic reverts
 when polling resumes. The separately configured join gate is unchanged and may

@@ -294,6 +294,17 @@ export class GroupApi {
     }));
   }
 
+  /** Read-only fallback for a rejected Open Cloud key when a cookie is available.
+   * This may omit private roles; never use it to authorize role writes. */
+  async getReadableRoles() {
+    try { return { roles: await this.getRoles(), usedPublicFallback: false }; }
+    catch (err) {
+      if (!this.apiKey || !this.cookie || ![401, 403].includes(err.status)) throw err;
+      const roles = await new GroupApi({ id: this.groupId }).getRoles();
+      return { roles, usedPublicFallback: true };
+    }
+  }
+
   /** Member directory via the public endpoint (paginated). */
   async listMembersPage(cursor) {
     const url = new URL(`${this.base.groups}/v1/groups/${this.groupId}/users`);
