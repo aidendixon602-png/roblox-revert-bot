@@ -866,7 +866,7 @@ export class Store {
     this.db.prepare('DELETE FROM incident_events WHERE incident_id IN (SELECT id FROM incidents WHERE group_id = ?)').run(numeric);
     this.db.prepare('DELETE FROM group_snapshot_members WHERE snapshot_id IN (SELECT id FROM group_snapshots WHERE group_id = ?)').run(numeric);
     this.db.prepare('DELETE FROM group_snapshot_roles WHERE snapshot_id IN (SELECT id FROM group_snapshots WHERE group_id = ?)').run(numeric);
-    for (const table of ['roles', 'members', 'actions', 'alerts', 'reverts', 'recovery', 'incident_archive', 'incidents', 'approvals', 'group_snapshots']) {
+    for (const table of ['roles', 'members', 'actions', 'audit_action_fingerprints', 'alerts', 'reverts', 'recovery', 'incident_archive', 'incidents', 'approvals', 'group_snapshots']) {
       this.db.prepare(`DELETE FROM ${table} WHERE group_id = ?`).run(numeric);
     }
     this.db.prepare('DELETE FROM settings WHERE key = ?').run(`incident.draft.${numeric}`);
