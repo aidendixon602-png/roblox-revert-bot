@@ -2247,10 +2247,10 @@ async function renderDiagnostics() {
     return (value / (1024 * 1024)).toFixed(1) + ' MB';
   };
   const statusLabel = (value) => ({
-    healthy: 'Healthy', error: 'Error', stale: 'Stale', waiting: 'Waiting', disabled: 'Disabled',
+    healthy: 'Healthy', error: 'Error', stale: 'Stale', waiting: 'Waiting', disabled: 'Disabled', auth_required: 'Authentication required', degraded: 'Degraded', retrying: 'Retrying', limited: 'Limited';
   }[value] ?? value);
   const chipClass = (value) => ({
-    healthy: 'good', error: 'bad', stale: 'warning', waiting: 'warning',
+    healthy: 'good', error: 'bad', stale: 'warning', waiting: 'warning', auth_required: 'bad', degraded: 'warning', retrying: 'warning', limited: 'warning',
     ok: 'good', warning: 'warning',
   }[value] ?? '');
   view.innerHTML = `
@@ -2268,12 +2268,12 @@ async function renderDiagnostics() {
         <tbody>
           ${data.groups.length ? data.groups.map((group) => `
             <tr>
-              <td><strong>${esc(group.name ?? 'Group ' + group.id)}</strong><div class="muted small">ID ${esc(group.id)}</div></td>
+              <td><strong>${esc(group.name ?? 'Group ' + group.id)}</strong><div class="muted small">ID ${esc(group.id)}</div><div class="muted small">Audit: ${esc(group.lastSyncStatus ?? 'never')} · Member sync: ${group.lastFullSyncAt ? esc(timeAgo(group.lastFullSyncAt)) : 'not yet'}</div></td>
               <td><span class="chip ${chipClass(group.status)}">${statusLabel(group.status)}</span></td>
               <td>${esc(group.protectionMode)}</td>
               <td class="small">${group.lastPolledAt ? esc(timeAgo(group.lastPolledAt)) : 'Never'}</td>
-              <td class="small">${group.hasApiKey ? 'Open Cloud' : ''}${group.hasApiKey && group.hasCookie ? ' + ' : ''}${group.hasCookie ? 'Cookie' : ''}${!group.hasApiKey && !group.hasCookie ? 'None' : ''}</td>
-              <td class="small muted">${esc(group.lastError ?? (group.ageSeconds === null ? 'Awaiting first poll' : 'No recent error'))}</td>
+              <td class="small">${group.hasApiKey ? 'Open Cloud key' : ''}${group.hasApiKey && (group.hasCookie || group.hasOAuth) ? ' + ' : ''}${group.hasCookie ? 'Cookie' : ''}${group.hasCookie && group.hasOAuth ? ' + ' : ''}${group.hasOAuth ? 'OAuth' : ''}${!group.hasApiKey && !group.hasCookie && !group.hasOAuth ? 'None' : ''}</td>
+              <td class="small muted">${esc(group.authDetail ?? group.connectionDetail ?? group.lastSyncDetail ?? group.lastError ?? (group.ageSeconds === null ? 'Awaiting first poll' : 'No recent error'))}</td>
             </tr>`).join('') : '<tr><td colspan="6"><div class="empty">No groups configured yet.</div></td></tr>'}
         </tbody></table>
       </div>
@@ -2291,6 +2291,16 @@ async function renderDiagnostics() {
         <p style="margin-top:8px"><span class="chip ${data.credentialEncryption.configured ? 'good' : 'warning'}">${data.credentialEncryption.configured ? 'Encryption enabled' : 'Encryption key not configured'}</span></p>
         <p class="small muted" style="margin-top:8px">${esc(data.credentialEncryption.algorithm)} for saved Roblox credentials. Keep the encryption key outside the repository and with secure backups.</p>
       </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <h3>Background maintenance</h3>
+      <div class="grid grid-3" style="margin-top:12px">
+        ${statCard('Member sync', data.memberSyncScheduler?.enabled ? 'Running' : 'Stopped', data.memberSyncScheduler ? 'Every ' + data.memberSyncScheduler.intervalHours + ' hour(s)' : 'Not configured')}
+        ${statCard('Pages per pass', data.memberSyncScheduler?.pagesPerRun ?? 'Unavailable', 'resumable batches')}
+        ${statCard('Completed syncs', data.memberSyncScheduler?.completed ?? 0, 'since process start')}
+      </div>
+      <p class="muted small" style="margin-top:10px">OAuth refresh is performed automatically where Roblox supports it. API keys and .ROBLOSECURITY cookies cannot be refreshed by the bot; when Roblox rejects them, replace them in Group Settings.</p>
     </div>
 
     <div class="card" style="margin-top:16px">
