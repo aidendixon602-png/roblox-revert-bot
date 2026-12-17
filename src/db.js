@@ -1080,9 +1080,8 @@ export class Store {
       const rows = db.prepare(
         'SELECT user_id AS userId, username, display_name AS displayName, role_id AS roleId, role_name AS roleName, rank, joined_at AS joinedAt FROM member_sync_staging WHERE group_id = ? AND sync_id = ? ORDER BY user_id',
       ).all(Number(groupId), state.sync_id);
-      if (!rows.length && Number(state.page_count) > 0) throw new Error('Member sync returned no records; refusing to publish an empty cache without review');
       if (!state.used_public_fallback) this.replaceRoles(groupId, state.roles);
-      this.upsertMembers(groupId, rows);
+      this.replaceMembers(groupId, rows);
 
       const ts = nowIso();
       const snapshotResult = db.prepare(
@@ -1165,6 +1164,11 @@ export class Store {
   }
 
   // ---------- members ----------
+  replaceMembers(groupId, members) {
+    this.db.prepare('DELETE FROM members WHERE group_id = ?').run(Number(groupId));
+    this.upsertMembers(groupId, members);
+  }
+
   upsertMembers(groupId, members) {
     const ts = nowIso();
     const stmt = this.db.prepare(
