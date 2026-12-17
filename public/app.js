@@ -1610,14 +1610,14 @@ async function renderApprovals() {
     ${canRequest ? `
       <div class="card" style="margin-bottom:16px">
         <h3>Submit an operation for approval</h3>
-        <p class="muted small">Bulk role changes and kicks require a second administrator. The exact target list is reviewed again before execution.</p>
+        <p class="muted small">Bulk role changes and kicks require a second administrator. The exact target list is reviewed again before execution.</p><p class="warn-box small">Set-rank can replace a member’s other roles. Use Add or Remove a role whenever you need to preserve multi-role memberships.</p>
         <form id="approval-create" style="margin-top:12px">
           <div class="grid grid-2">
-            <div class="field"><label>Operation</label><select name="operation"><option value="add">Add a role to members</option><option value="remove">Remove a role from members</option><option value="kick">Kick members</option></select></div>
+            <div class="field"><label>Operation</label><select name="operation"><option value="add">Add a role to members</option><option value="remove">Remove a role from members</option><option value="rank">Set a member's rank (may replace other roles)</option><option value="kick">Kick members</option></select></div>
             <div class="field"><label>Role ID <span class="muted">(for add/remove)</span></label><input name="roleId" type="number" min="1" placeholder="Roblox group role ID" /></div>
           </div>
           <div class="field"><label>Members</label><textarea name="users" rows="4" placeholder="Enter Roblox user IDs or usernames, one per line or comma-separated" required></textarea></div>
-          <div class="row"><button class="btn btn-primary" type="submit">Submit for approval</button><span class="muted small">Up to 25 role changes or 50 kicks per request.</span></div>
+          <div class="row"><button class="btn btn-primary" type="submit">Submit for approval</button><span class="muted small">Up to 25 add/remove operations, 100 set-rank operations, or 50 kicks per request.</span></div>
         </form>
       </div>
     ` : ''}
