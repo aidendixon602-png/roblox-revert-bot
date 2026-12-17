@@ -261,6 +261,7 @@ const ROUTES = {
   protection: { title: 'Protection', sub: 'Detection thresholds and automation', render: renderProtection },
   joingate: { title: 'Join gate', sub: 'Preventive screening for new members', render: renderJoinGate },
   settings: { title: 'Settings', sub: 'Credentials, API token and maintenance', render: renderSettings },
+  access: { title: 'Access control', sub: 'Manage dashboard accounts and review administrative access', render: renderAccessControl },
 };
 
 function route() {
@@ -1568,6 +1569,124 @@ async function renderSettings() {
       toast(err.message, 'error');
     }
   });
+}
+
+// ---------------------------------------------------------------------------
+// Access control
+// ---------------------------------------------------------------------------
+async function renderAccessControl() {
+  const view = $('#view');
+  if (state.user?.role !== 'owner') {
+    view.innerHTML = '<div class="danger-box">Only the Owner account can manage dashboard access.</div>';
+    return;
+  }
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading access records…</div>';
+  const [data, history] = await Promise.all([
+    api('/api/admin/users'),
+    api('/api/admin/access-log?limit=40'),
+  ]);
+  const roleLabel = (role) => ({ owner: 'Owner', administrator: 'Administrator', moderator: 'Moderator', auditor: 'Auditor' }[role] ?? role);
+  view.innerHTML = `
+    <div class="stack" style="max-width:1040px">
+      <div class="card">
+        <div class="row-between">
+          <div><h3>Dashboard accounts</h3><p class="muted small">Create separate logins and assign each person only the access they need.</p></div>
+          <span class="chip good">Signed in as Owner</span>
+        </div>
+        <form id="account-create" style="margin-top:14px">
+          <div class="grid grid-3">
+            <div class="field"><label>Username</label><input name="username" required minlength="3" maxlength="32" pattern="[A-Za-z0-9_.-]+" placeholder="staff.username" /></div>
+            <div class="field"><label>Temporary password</label><input name="password" type="password" required minlength="12" autocomplete="new-password" placeholder="At least 12 characters" /></div>
+            <div class="field"><label>Role</label><select name="role"><option value="administrator">Administrator</option><option value="moderator">Moderator</option><option value="auditor" selected>Auditor</option></select></div>
+          </div>
+          <div class="row" style="margin-top:12px"><button class="btn btn-primary" type="submit">Create account</button><span class="muted small">Share temporary credentials securely. Users can change their password after signing in.</span></div>
+        </form>
+      </div>
+
+      <div class="card">
+        <h3>Authorized users</h3>
+        <div class="table-wrap" style="margin-top:12px">
+          <table>
+            <thead><tr><th>Account</th><th>Role</th><th>Status</th><th>Last login</th><th>Actions</th></tr></thead>
+            <tbody>
+              ${data.users.map((user) => `
+                <tr>
+                  <td><strong>${esc(user.username)}</strong><div class="muted small">Created ${esc(fmtDateTime(user.created_at))}</div></td>
+                  <td>${user.role === 'owner' ? '<span class="chip good">Owner</span>' : `
+                    <select class="account-role" data-id="${user.id}">
+                      <option value="administrator" ${user.role === 'administrator' ? 'selected' : ''}>Administrator</option>
+                      <option value="moderator" ${user.role === 'moderator' ? 'selected' : ''}>Moderator</option>
+                      <option value="auditor" ${user.role === 'auditor' ? 'selected' : ''}>Auditor</option>
+                    </select>`}
+                  </td>
+                  <td><span class="chip ${user.active ? 'good' : 'bad'}">${user.active ? 'Active' : 'Disabled'}</span></td>
+                  <td class="small muted">${user.last_login_at ? esc(fmtDateTime(user.last_login_at)) : 'Never'}</td>
+                  <td>${user.role === 'owner' ? '<span class="muted small">Primary account</span>' : `
+                    <div class="row">
+                      <button class="btn btn-sm account-toggle" data-id="${user.id}" data-active="${user.active}">${user.active ? 'Disable' : 'Enable'}</button>
+                      <button class="btn btn-sm account-reset" data-id="${user.id}" data-name="${esc(user.username)}">Reset password</button>
+                    </div>`}
+                  </td>
+                </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+        <p class="muted small" style="margin-top:10px">Disabling an account blocks its next request immediately. Role changes are enforced by the server on every request.</p>
+      </div>
+
+      <div class="card">
+        <h3>Administrative access history</h3>
+        <p class="muted small">Account sign-ins and access-control changes.</p>
+        <div class="stack" style="margin-top:12px;gap:8px">
+          ${history.events.length ? history.events.map((event) => `
+            <div class="row-between" style="border-bottom:1px solid var(--line);padding:8px 0">
+              <div><strong>${esc(event.action)}</strong><div class="muted small">${esc(event.actor_username ?? 'System')} ${event.target_username ? '→ ' + esc(event.target_username) : ''} ${event.detail ? '· ' + esc(event.detail) : ''}</div></div>
+              <span class="muted small">${timeAgo(event.created_at)}</span>
+            </div>`).join('') : '<div class="empty">No access events recorded yet.</div>'}
+        </div>
+      </div>
+    </div>
+  `;
+
+  $('#account-create').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const payload = Object.fromEntries(new FormData(form).entries());
+    try {
+      await api('/api/admin/users', { method: 'POST', body: payload });
+      toast('Dashboard account created', 'success');
+      await renderAccessControl();
+    } catch (err) { toast(err.message, 'error'); }
+  });
+
+  $('.account-role').forEach((select) => select.addEventListener('change', async () => {
+    try {
+      await api('/api/admin/users/' + select.dataset.id, { method: 'PATCH', body: { role: select.value } });
+      toast('Account role updated', 'success');
+      await renderAccessControl();
+    } catch (err) { toast(err.message, 'error'); }
+  }));
+
+  $('.account-toggle').forEach((button) => button.addEventListener('click', async () => {
+    const active = button.dataset.active !== 'true';
+    const action = active ? 'enable' : 'disable';
+    if (!confirm(`Are you sure you want to ${action} this account?`)) return;
+    try {
+      await api('/api/admin/users/' + button.dataset.id, { method: 'PATCH', body: { active } });
+      toast(active ? 'Account enabled' : 'Account disabled', 'success');
+      await renderAccessControl();
+    } catch (err) { toast(err.message, 'error'); }
+  }));
+
+  $('.account-reset').forEach((button) => button.addEventListener('click', async () => {
+    const password = prompt('Enter a new temporary password for ' + button.dataset.name + ' (at least 12 characters):');
+    if (password === null) return;
+    try {
+      await api('/api/admin/users/' + button.dataset.id, { method: 'PATCH', body: { password } });
+      toast('Temporary password set', 'success');
+      await renderAccessControl();
+    } catch (err) { toast(err.message, 'error'); }
+  }));
 }
 
 function needGroup() {
