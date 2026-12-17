@@ -355,7 +355,7 @@ export class Store {
     this.ensureColumn('actions', 'processing_error', 'TEXT');
     this.backfillActionFingerprints();
     this.db.prepare('UPDATE actions SET processed_at = created_at WHERE processed_at IS NULL AND fetched_at IS NOT NULL').run();
-    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS actions_group_fingerprint ON actions (group_id, fingerprint)');
+    this.db.exec('CREATE INDEX IF NOT EXISTS actions_group_fingerprint ON actions (group_id, fingerprint)');
     const restartNote = 'The process restarted while this approval was executing. Verify live Roblox state before attempting any further action.';
     this.db.prepare("UPDATE approvals SET status = 'unknown', decision_note = COALESCE(decision_note, ?), result = COALESCE(result, ?), updated_at = ?, decided_at = ? WHERE status = 'processing'")
       .run(restartNote, JSON.stringify({ status: 'unknown', verificationRequired: true, message: restartNote }), nowIso(), nowIso());
@@ -1118,8 +1118,8 @@ export class Store {
         `INSERT INTO actions (group_id, action_type, actor_id, actor_name, target_id, target_name,
            old_role_id, old_role_name, new_role_id, new_role_name, description, created_at, fetched_at,
            source, raw, fingerprint)
-         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-         ON CONFLICT(group_id, fingerprint) DO NOTHING`,
+         SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?
+         WHERE NOT EXISTS (SELECT 1 FROM actions WHERE group_id = ? AND fingerprint = ?)`,
       ).run(
         Number(groupId),
         action.actionType,
@@ -1136,6 +1136,8 @@ export class Store {
         nowIso(),
         action.source ?? 'audit-log',
         action.raw ? JSON.stringify(action.raw) : null,
+        fingerprint,
+        Number(groupId),
         fingerprint,
       );
       if (Number(result.changes) === 0) return null;
