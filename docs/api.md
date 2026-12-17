@@ -141,3 +141,10 @@ A group sync now saves a snapshot of the member records returned by the member-l
 - `GET /api/groups/:id/snapshots/compare?from=1&to=2` compares two snapshots and reports added members, removed members, changed visible role fields, and unchanged members.
 
 Snapshot identity is numeric Roblox user ID. Usernames are display metadata. The member-list endpoint exposes a role field but does not enumerate every role on multi-role memberships. Therefore, these snapshots are suitable for historical comparison of the returned member-list data, not as a complete multi-role restoration source. Partial snapshots must not be interpreted as complete group membership. Additive snapshot restoration is not yet included.
+
+
+## Diagnostics
+
+- `GET /api/diagnostics` returns monitor status/counters, per-group health and credential-presence flags, database quick-check results, local record counts, and whether credential encryption is configured.
+
+This endpoint requires the Administrator or Owner role. It does not return API keys, cookies, or other credential values.
