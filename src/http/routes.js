@@ -368,7 +368,11 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     if (approval.requester_id === ctx.session.user.id) throw new HttpError(403, 'A different administrator must approve this request');
     const group = freshGroup(approval.group_id);
     const body = await readJsonBody(ctx.req);
+    if (!store.claimApproval(id, { approverId: ctx.session.user.id, approverUsername: ctx.session.user.username })) {
+      throw new HttpError(409, 'Another administrator is already processing this request, or it is no longer pending.');
+    }
     const approvalOwner = 'approval:' + approval.id;
+    try {
     let result;
     let preview = approval.preview;
     if (approval.operation === 'add' || approval.operation === 'remove') {
@@ -506,6 +510,28 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
       detail: approval.operation + ' in group ' + group.id,
     });
     sendJson(ctx.res, 200, { approval: updated, result });
+    } catch (err) {
+      const current = store.getApproval(id);
+      if (current?.status === 'processing') {
+        const note = 'Execution could not be confirmed. Verify every affected member on Roblox before retrying. ' + String(err.message ?? 'Unknown error').slice(0, 350);
+        store.updateApproval(id, {
+          status: 'unknown',
+          approverId: ctx.session.user.id,
+          approverUsername: ctx.session.user.username,
+          decisionNote: note,
+          result: { status: 'unknown', verificationRequired: true, error: String(err.message ?? 'Unknown error') },
+          decidedAt: new Date().toISOString(),
+        });
+        store.recordAccessEvent({
+          actorId: ctx.session.user.id,
+          actorUsername: ctx.session.user.username,
+          action: 'approval.unknown',
+          targetId: id,
+          detail: approval.operation + ' in group ' + group.id,
+        });
+      }
+      throw err;
+    }
   });
 
   r.post('/api/approvals/:id/reject', authenticated, csrfGuard, async (ctx) => {
