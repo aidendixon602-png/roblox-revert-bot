@@ -1078,7 +1078,7 @@ function sanitizePolicy(input) {
     if (!['off', 'alert', 'revert'].includes(input.mode)) throw new HttpError(400, 'mode must be off, alert or revert');
     policy.mode = input.mode;
   }
-  for (const key of ['autoRevertRanks', 'autoRevertKicks', 'rejoinKicked', 'notifyWebhook', 'dryRun', 'requireApprovalForBulkRoles']) {
+  for (const key of ['autoRevertRanks', 'autoRevertKicks', 'rejoinKicked', 'notifyWebhook', 'dryRun']) {
     if (input[key] !== undefined) policy[key] = Boolean(input[key]);
   }
   if (input.joinGate !== undefined) {
