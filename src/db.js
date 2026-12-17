@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { nowIso, safeJsonParse } from './util.js';
 import { DEFAULT_JOIN_GATE } from './joinGateConfig.js';
+import { encryptSecret, decryptSecret, isEncryptedSecret, hasCredentialEncryptionKey } from './secretStore.js';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS settings (
@@ -250,6 +251,7 @@ export class Store {
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA);
+    if (hasCredentialEncryptionKey()) this.migrateCredentialStorage();
   }
 
   // ---------- dashboard accounts and access history ----------
@@ -442,6 +444,16 @@ export class Store {
     return this.getApproval(id);
   }
 
+  migrateCredentialStorage() {
+    const rows = this.db.prepare('SELECT id, api_key, cookie FROM groups').all();
+    const update = this.db.prepare('UPDATE groups SET api_key = ?, cookie = ?, updated_at = ? WHERE id = ?');
+    for (const row of rows) {
+      const apiKey = row.api_key && !isEncryptedSecret(row.api_key) ? encryptSecret(row.api_key) : row.api_key;
+      const cookie = row.cookie && !isEncryptedSecret(row.cookie) ? encryptSecret(row.cookie) : row.cookie;
+      if (apiKey !== row.api_key || cookie !== row.cookie) update.run(apiKey, cookie, nowIso(), row.id);
+    }
+  }
+
   close() {
     this.db.close();
   }
@@ -482,8 +494,8 @@ export class Store {
           Number(group.id),
           group.name ?? null,
           group.iconUrl ?? null,
-          group.apiKey ?? null,
-          group.cookie ?? null,
+          encryptSecret(group.apiKey ?? null),
+          encryptSecret(group.cookie ?? null),
           group.webhookUrl ?? null,
           group.enabled === false ? 0 : 1,
           JSON.stringify(policy),
@@ -499,8 +511,8 @@ export class Store {
         .run(
           group.name ?? existing.name ?? null,
           group.iconUrl ?? existing.iconUrl ?? null,
-          group.apiKey !== undefined ? group.apiKey : existing.apiKey,
-          group.cookie !== undefined ? group.cookie : existing.cookie,
+          encryptSecret(group.apiKey !== undefined ? group.apiKey : existing.apiKey),
+          encryptSecret(group.cookie !== undefined ? group.cookie : existing.cookie),
           group.webhookUrl !== undefined ? group.webhookUrl : existing.webhookUrl,
           group.enabled === undefined ? (existing.enabled ? 1 : 0) : group.enabled ? 1 : 0,
           JSON.stringify(policy),
@@ -923,8 +935,8 @@ function hydrateGroup(row) {
     id: row.id,
     name: row.name,
     iconUrl: row.icon_url,
-    apiKey: row.api_key,
-    cookie: row.cookie,
+    apiKey: decryptSecret(row.api_key),
+    cookie: decryptSecret(row.cookie),
     webhookUrl: row.webhook_url,
     enabled: Boolean(row.enabled),
     policy: { ...DEFAULT_POLICY, ...(safeJsonParse(row.policy, {}) ?? {}) },
