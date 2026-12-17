@@ -499,7 +499,7 @@ export class GroupApi {
     if (this.apiKey) {
       try {
         const data = await request(build(this.base.apis), { apiKey: this.apiKey });
-        return toAuditPage(data);
+        return { ...toAuditPage(data), authSource: 'open-cloud' };
       } catch (err) {
         // Only credential rejection may trigger cookie fallback. Rate limits,
         // outages and malformed responses must remain visible to the poller.
@@ -511,7 +511,7 @@ export class GroupApi {
         build(this.base.groups).replace('/legacy-groups/v1/groups', '/v1/groups'),
         { cookie: this.cookie },
       );
-      return toAuditPage(data);
+      return { ...toAuditPage(data), authSource: 'cookie' };
     }
     throw new RobloxError(
       'The audit log needs credentials. Add an Open Cloud API key with "group:read" (audit log) or a .ROBLOSECURITY cookie.',
