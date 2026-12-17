@@ -386,6 +386,11 @@ async function renderOverview() {
           <div class="stat"><span class="label">Mode</span><span><span class="chip ${groupSelect.mode === 'revert' ? 'good' : groupSelect.mode === 'alert' ? 'info' : ''}">${groupSelect.mode}</span></span></div>
           <div class="stat"><span class="label">Last poll</span><span>${timeAgo(groupSelect.lastPolledAt)}</span></div>
         </div>
+        <div class="row-between" style="margin-top:12px">
+          <span class="chip ${groupSelect.connection?.status === 'connected' ? 'good' : groupSelect.connection?.status === 'credential_warning' ? 'warning' : 'bad'}">Roblox: ${esc((groupSelect.connection?.status ?? 'pending').replaceAll('_', ' '))}</span>
+          ${groupSelect.connection?.retryInSeconds ? `<span class="muted small">Retry in ${Math.ceil(groupSelect.connection.retryInSeconds)}s</span>` : ''}
+        </div>
+        ${groupSelect.connection?.manualActionRequired ? '<div class="warn-box" style="margin-top:10px">Roblox rejected the saved credentials or none are configured. Update the API key or cookie in Settings. Roblox does not provide a silent refresh flow for these credentials.</div>' : ''}
         ${groupSelect.lastError ? `<div class="danger-box" style="margin-top:12px">${esc(groupSelect.lastError)}</div>` : ''}
         <div class="row" style="margin-top:14px">
           <a class="btn btn-sm" href="#/audit">Open audit log</a>
