@@ -141,6 +141,7 @@ const ROLE_PERMISSIONS = {
 function requiredPermission(method, pathname) {
   const path = pathname.replace(/\/$/, '') || '/';
   if (path.startsWith('/api/admin/')) return 'manage_accounts';
+  if (path.startsWith('/api/incidents/') && method !== 'GET') return 'manage_incidents';
   if (path === '/api/settings' || path.startsWith('/api/settings/')) return method === 'GET' ? 'manage_settings' : 'manage_settings';
   if (path === '/api/groups' && method !== 'GET') return 'manage_groups';
   if (/^\/api\/groups\/\d+$/.test(path) && method !== 'GET') return 'manage_groups';
