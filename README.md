@@ -35,6 +35,7 @@ run yourself.
 | **Re-ranking** | Single-member ranking is immediate. Bulk set-rank requests go through a second-administrator approval; bulk kicks use the same queue. |
 | **Protection policy** | Per-group thresholds, trusted actors, watch list, dry-run mode, auto-revert on/off. |
 | **Recovery queue** | Members removed during a raid are tracked so you can put them back. |
+| **Member profiles** | Look up a member’s current Open Cloud roles, using numeric user IDs and clearly marking when Roblox omits the full roles list. |
 | **Group snapshots** | Captures member-sync history, labels incomplete syncs, and compares added, removed, and changed visible role assignments. |
 | **Diagnostics** | Reports monitor health, per-group connection status, database integrity, cache counts, and credential-encryption configuration. |
 | **Database backups** | Creates consistent SQLite snapshots, verifies integrity, and applies configurable local retention. |
