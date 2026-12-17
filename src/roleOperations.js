@@ -7,7 +7,7 @@ import { randomToken } from './util.js';
 const TTL = 5 * 60_000;
 const MAX_PLANS = 100;
 const MAX_USERS = 25;
-const credentialFingerprint = (group) => createHash('sha256').update(JSON.stringify({ apiKey: group.apiKey ?? null, oauthRefreshToken: group.oauthRefreshToken ?? null, oauthAccessToken: group.oauthAccessToken ?? null })).digest('hex');
+const credentialFingerprint = (group) => createHash('sha256').update(JSON.stringify({ apiKey: group.apiKey ?? null, oauthEnabled: Boolean(group.oauthRefreshToken || group.oauthAccessToken) })).digest('hex');
 
 function parseUser(raw) {
   if (typeof raw === 'object' && raw !== null) raw = raw.userId ?? raw.username;
