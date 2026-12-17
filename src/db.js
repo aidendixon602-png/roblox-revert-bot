@@ -6,6 +6,7 @@ import path from 'node:path';
 import { createHash } from 'node:crypto';
 import { nowIso, safeJsonParse } from './util.js';
 import { DEFAULT_JOIN_GATE } from './joinGateConfig.js';
+import { encryptSecret, decryptSecret, isEncryptedSecret, hasCredentialEncryptionKey } from './secretStore.js';
 
 const SCHEMA = `
 CREATE TABLE IF NOT EXISTS settings (
@@ -138,6 +139,136 @@ CREATE TABLE IF NOT EXISTS recovery (
   restored_at TEXT
 );
 CREATE INDEX IF NOT EXISTS recovery_status ON recovery (group_id, status);
+
+CREATE TABLE IF NOT EXISTS dashboard_accounts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  password_hash TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'auditor',
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  last_login_at TEXT
+);
+CREATE INDEX IF NOT EXISTS dashboard_accounts_role ON dashboard_accounts (role, active);
+
+CREATE TABLE IF NOT EXISTS access_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  actor_id INTEGER,
+  actor_username TEXT,
+  action TEXT NOT NULL,
+  target_id INTEGER,
+  target_username TEXT,
+  detail TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS access_events_created ON access_events (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS api_tokens (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  token_hint TEXT NOT NULL,
+  scopes TEXT NOT NULL,
+  group_ids TEXT NOT NULL,
+  created_by INTEGER,
+  created_by_username TEXT,
+  created_at TEXT NOT NULL,
+  expires_at TEXT,
+  last_used_at TEXT,
+  revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS api_tokens_revoked ON api_tokens (revoked_at, expires_at);
+
+
+CREATE TABLE IF NOT EXISTS incidents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id INTEGER NOT NULL,
+  incident_key TEXT NOT NULL,
+  severity TEXT NOT NULL DEFAULT 'warning',
+  title TEXT NOT NULL,
+  detail TEXT,
+  status TEXT NOT NULL DEFAULT 'open',
+  actor_id INTEGER,
+  target_id INTEGER,
+  assigned_to INTEGER,
+  assigned_username TEXT,
+  resolution TEXT,
+  first_seen TEXT NOT NULL,
+  last_seen TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS incidents_group_updated ON incidents (group_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS incidents_status ON incidents (status, severity, updated_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS incidents_active_key ON incidents (group_id, incident_key)
+  WHERE status IN ('open', 'investigating', 'contained');
+
+CREATE TABLE IF NOT EXISTS incident_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  incident_id INTEGER NOT NULL,
+  event_type TEXT NOT NULL,
+  alert_id INTEGER,
+  action_id INTEGER,
+  actor_id INTEGER,
+  detail TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS incident_events_incident ON incident_events (incident_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS approvals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id INTEGER NOT NULL,
+  operation TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  preview TEXT,
+  requester_id INTEGER NOT NULL,
+  requester_username TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  approver_id INTEGER,
+  approver_username TEXT,
+  decision_note TEXT,
+  result TEXT,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  decided_at TEXT
+);
+CREATE INDEX IF NOT EXISTS approvals_status ON approvals (status, expires_at, created_at DESC);
+CREATE INDEX IF NOT EXISTS approvals_group ON approvals (group_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS group_snapshots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id INTEGER NOT NULL,
+  source TEXT NOT NULL DEFAULT 'member-sync',
+  complete INTEGER NOT NULL DEFAULT 0,
+  role_coverage TEXT NOT NULL DEFAULT 'highest-visible-role',
+  member_count INTEGER NOT NULL DEFAULT 0,
+  role_count INTEGER NOT NULL DEFAULT 0,
+  note TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS group_snapshots_group_created ON group_snapshots (group_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS group_snapshot_roles (
+  snapshot_id INTEGER NOT NULL,
+  role_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  rank INTEGER NOT NULL,
+  PRIMARY KEY (snapshot_id, role_id)
+);
+
+CREATE TABLE IF NOT EXISTS group_snapshot_members (
+  snapshot_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  username TEXT,
+  display_name TEXT,
+  role_id INTEGER,
+  role_name TEXT,
+  rank INTEGER,
+  PRIMARY KEY (snapshot_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS snapshot_members_user ON group_snapshot_members (user_id, snapshot_id);
 `;
 
 export const DEFAULT_POLICY = {
@@ -169,6 +300,452 @@ export class Store {
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA);
+    const restartNote = 'The process restarted while this approval was executing. Verify live Roblox state before attempting any further action.';
+    this.db.prepare("UPDATE approvals SET status = 'unknown', decision_note = COALESCE(decision_note, ?), result = COALESCE(result, ?), updated_at = ?, decided_at = ? WHERE status = 'processing'")
+      .run(restartNote, JSON.stringify({ status: 'unknown', verificationRequired: true, message: restartNote }), nowIso(), nowIso());
+    if (hasCredentialEncryptionKey()) this.migrateCredentialStorage();
+  }
+
+  // ---------- dashboard accounts and access history ----------
+  listAccounts() {
+    return this.db.prepare('SELECT id, username, role, active, created_at, updated_at, last_login_at FROM dashboard_accounts ORDER BY created_at ASC, id ASC').all().map((row) => ({ ...row, active: Boolean(row.active) }));
+  }
+
+  getAccountForLogin(username) {
+    return this.db.prepare('SELECT * FROM dashboard_accounts WHERE username = ? COLLATE NOCASE').get(String(username ?? '').trim()) ?? null;
+  }
+
+  getAccountForAuth(id) {
+    return this.db.prepare('SELECT * FROM dashboard_accounts WHERE id = ?').get(Number(id)) ?? null;
+  }
+
+  createAccount({ username, passwordHash, role = 'auditor', active = true }) {
+    const ts = nowIso();
+    const result = this.db.prepare('INSERT INTO dashboard_accounts (username, password_hash, role, active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)').run(String(username).trim(), String(passwordHash), String(role), active ? 1 : 0, ts, ts);
+    return this.listAccounts().find((row) => row.id === Number(result.lastInsertRowid)) ?? null;
+  }
+
+  updateAccount(id, patch = {}) {
+    const fields = [];
+    const values = [];
+    if (patch.username !== undefined) { fields.push('username = ?'); values.push(String(patch.username).trim()); }
+    if (patch.passwordHash !== undefined) { fields.push('password_hash = ?'); values.push(String(patch.passwordHash)); }
+    if (patch.role !== undefined) { fields.push('role = ?'); values.push(String(patch.role)); }
+    if (patch.active !== undefined) { fields.push('active = ?'); values.push(patch.active ? 1 : 0); }
+    if (!fields.length) return this.listAccounts().find((row) => row.id === Number(id)) ?? null;
+    fields.push('updated_at = ?');
+    values.push(nowIso(), Number(id));
+    this.db.prepare('UPDATE dashboard_accounts SET ' + fields.join(', ') + ' WHERE id = ?').run(...values);
+    return this.listAccounts().find((row) => row.id === Number(id)) ?? null;
+  }
+
+  setAccountLastLogin(id) {
+    const ts = nowIso();
+    this.db.prepare('UPDATE dashboard_accounts SET last_login_at = ?, updated_at = ? WHERE id = ?').run(ts, ts, Number(id));
+  }
+
+  recordAccessEvent({ actorId = null, actorUsername = null, action, targetId = null, targetUsername = null, detail = null }) {
+    const result = this.db.prepare('INSERT INTO access_events (actor_id, actor_username, action, target_id, target_username, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(actorId === null ? null : Number(actorId), actorUsername, String(action), targetId === null ? null : Number(targetId), targetUsername, detail, nowIso());
+    return Number(result.lastInsertRowid);
+  }
+
+  listAccessEvents(limit = 50) {
+    const bounded = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 50)));
+    return this.db.prepare('SELECT * FROM access_events ORDER BY created_at DESC, id DESC LIMIT ?').all(bounded);
+  }
+
+  // ---------- scoped bot API tokens ----------
+  createApiToken({ name, token, scopes, groupIds, createdBy = null, createdByUsername = null, expiresAt = null }) {
+    const hash = createHash('sha256').update(String(token)).digest('hex');
+    const result = this.db.prepare(
+      'INSERT INTO api_tokens (name, token_hash, token_hint, scopes, group_ids, created_by, created_by_username, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      String(name),
+      hash,
+      String(token).slice(-6),
+      JSON.stringify(scopes),
+      JSON.stringify(groupIds),
+      createdBy === null ? null : Number(createdBy),
+      createdByUsername,
+      nowIso(),
+      expiresAt,
+    );
+    return this.getApiTokenMetadata(Number(result.lastInsertRowid));
+  }
+
+  listApiTokens() {
+    return this.db.prepare(
+      'SELECT id, name, token_hint, scopes, group_ids, created_by, created_by_username, created_at, expires_at, last_used_at, revoked_at FROM api_tokens ORDER BY created_at DESC, id DESC',
+    ).all().map((row) => ({
+      ...row,
+      scopes: safeJsonParse(row.scopes, []),
+      groupIds: safeJsonParse(row.group_ids, []),
+    }));
+  }
+
+  getApiTokenMetadata(id) {
+    return this.listApiTokens().find((row) => row.id === Number(id)) ?? null;
+  }
+
+  getApiTokenBySecret(token) {
+    if (!token) return null;
+    const hash = createHash('sha256').update(String(token)).digest('hex');
+    const row = this.db.prepare('SELECT * FROM api_tokens WHERE token_hash = ?').get(hash);
+    return row ? {
+      ...row,
+      scopes: safeJsonParse(row.scopes, []),
+      groupIds: safeJsonParse(row.group_ids, []),
+    } : null;
+  }
+
+  touchApiToken(id) {
+    this.db.prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?').run(nowIso(), Number(id));
+  }
+
+  revokeApiToken(id) {
+    const token = this.getApiTokenMetadata(id);
+    if (!token) return null;
+    this.db.prepare('UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(nowIso(), Number(id));
+    return this.getApiTokenMetadata(id);
+  }
+
+  // ---------- incident center ----------
+  upsertIncident({ groupId, incidentKey, severity = 'warning', title, detail = null, alertId = null, actionId = null, actorId = null, targetId = null }) {
+    const ts = nowIso();
+    let incident = this.db.prepare(
+      "SELECT * FROM incidents WHERE group_id = ? AND incident_key = ? AND status IN ('open', 'investigating', 'contained')",
+    ).get(Number(groupId), String(incidentKey));
+    if (incident) {
+      const severityRank = { info: 0, warning: 1, critical: 2 };
+      const nextSeverity = (severityRank[severity] ?? 1) > (severityRank[incident.severity] ?? 1) ? severity : incident.severity;
+      this.db.prepare(
+        'UPDATE incidents SET severity = ?, title = ?, detail = ?, last_seen = ?, updated_at = ?, actor_id = COALESCE(?, actor_id), target_id = COALESCE(?, target_id) WHERE id = ?',
+      ).run(nextSeverity, String(title), detail, ts, ts, actorId === null ? null : Number(actorId), targetId === null ? null : Number(targetId), incident.id);
+    } else {
+      const result = this.db.prepare(
+        'INSERT INTO incidents (group_id, incident_key, severity, title, detail, status, actor_id, target_id, first_seen, last_seen, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(Number(groupId), String(incidentKey), severity, String(title), detail, 'open', actorId === null ? null : Number(actorId), targetId === null ? null : Number(targetId), ts, ts, ts);
+      incident = { id: Number(result.lastInsertRowid) };
+    }
+    const current = this.getIncident(incident.id);
+    this.addIncidentEvent({
+      incidentId: current.id,
+      eventType: 'detection',
+      alertId,
+      actionId,
+      actorId,
+      detail: detail ?? title,
+    });
+    return this.getIncident(current.id);
+  }
+
+  getIncident(id) {
+    return this.db.prepare('SELECT * FROM incidents WHERE id = ?').get(Number(id)) ?? null;
+  }
+
+  listIncidents({ groupId, status, severity, actorId, targetId, limit = 100, offset = 0 } = {}) {
+    const where = [];
+    const args = [];
+    if (groupId !== undefined && groupId !== null && groupId !== '') { where.push('group_id = ?'); args.push(Number(groupId)); }
+    if (status) { where.push('status = ?'); args.push(String(status)); }
+    if (severity) { where.push('severity = ?'); args.push(String(severity)); }
+    if (actorId) { where.push('actor_id = ?'); args.push(Number(actorId)); }
+    if (targetId) { where.push('target_id = ?'); args.push(Number(targetId)); }
+    const clause = where.length ? ' WHERE ' + where.join(' AND ') : '';
+    const boundedLimit = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 100)));
+    const boundedOffset = Math.max(0, Math.min(1000000, Math.trunc(Number(offset) || 0)));
+    const total = this.db.prepare('SELECT COUNT(*) AS n FROM incidents' + clause).get(...args).n;
+    const rows = this.db.prepare('SELECT * FROM incidents' + clause + ' ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?').all(...args, boundedLimit, boundedOffset);
+    return { rows, total, limit: boundedLimit, offset: boundedOffset };
+  }
+
+  updateIncident(id, patch = {}) {
+    const allowedStatuses = ['open', 'investigating', 'contained', 'resolved', 'false_positive'];
+    const fields = [];
+    const values = [];
+    if (patch.status !== undefined) {
+      if (!allowedStatuses.includes(patch.status)) throw new Error('Invalid incident status');
+      fields.push('status = ?'); values.push(patch.status);
+      fields.push('resolved_at = ?'); values.push(['resolved', 'false_positive'].includes(patch.status) ? nowIso() : null);
+    }
+    if (patch.assignedTo !== undefined) { fields.push('assigned_to = ?'); values.push(patch.assignedTo === null ? null : Number(patch.assignedTo)); }
+    if (patch.assignedUsername !== undefined) { fields.push('assigned_username = ?'); values.push(patch.assignedUsername); }
+    if (patch.resolution !== undefined) { fields.push('resolution = ?'); values.push(patch.resolution); }
+    if (!fields.length) return this.getIncident(id);
+    fields.push('updated_at = ?'); values.push(nowIso(), Number(id));
+    this.db.prepare('UPDATE incidents SET ' + fields.join(', ') + ' WHERE id = ?').run(...values);
+    return this.getIncident(id);
+  }
+
+  addIncidentEvent({ incidentId, eventType = 'note', alertId = null, actionId = null, actorId = null, detail = null }) {
+    const result = this.db.prepare(
+      'INSERT INTO incident_events (incident_id, event_type, alert_id, action_id, actor_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(Number(incidentId), String(eventType), alertId === null ? null : Number(alertId), actionId === null ? null : Number(actionId), actorId === null ? null : Number(actorId), detail, nowIso());
+    return Number(result.lastInsertRowid);
+  }
+
+  listIncidentEvents(incidentId, limit = 200) {
+    const bounded = Math.max(1, Math.min(500, Math.trunc(Number(limit) || 200)));
+    return this.db.prepare('SELECT * FROM incident_events WHERE incident_id = ? ORDER BY created_at ASC, id ASC LIMIT ?').all(Number(incidentId), bounded);
+  }
+
+  // ---------- group snapshots ----------
+  createGroupSnapshot({ groupId, source = 'member-sync', complete = false, roleCoverage = 'highest-visible-role', members = [], roles = [], note = null }) {
+    const ts = nowIso();
+    const db = this.db;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = db.prepare(
+        'INSERT INTO group_snapshots (group_id, source, complete, role_coverage, member_count, role_count, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(Number(groupId), String(source), complete ? 1 : 0, String(roleCoverage), members.length, roles.length, note, ts);
+      const snapshotId = Number(result.lastInsertRowid);
+      const addRole = db.prepare(
+        'INSERT OR REPLACE INTO group_snapshot_roles (snapshot_id, role_id, name, rank) VALUES (?, ?, ?, ?)',
+      );
+      for (const role of roles) {
+        const id = Number(role.id ?? role.roleId);
+        if (!Number.isSafeInteger(id) || id <= 0) continue;
+        addRole.run(snapshotId, id, String(role.name ?? 'Unknown role'), Number(role.rank) || 0);
+      }
+      const addMember = db.prepare(
+        'INSERT OR REPLACE INTO group_snapshot_members (snapshot_id, user_id, username, display_name, role_id, role_name, rank) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      );
+      for (const member of members) {
+        const id = Number(member.userId ?? member.user_id);
+        if (!Number.isSafeInteger(id) || id <= 0) continue;
+        addMember.run(
+          snapshotId,
+          id,
+          member.username ?? null,
+          member.displayName ?? member.display_name ?? null,
+          member.roleId === undefined && member.role_id === undefined ? null : Number(member.roleId ?? member.role_id),
+          member.roleName ?? member.role_name ?? null,
+          member.rank === undefined || member.rank === null ? null : Number(member.rank),
+        );
+      }
+      db.exec('COMMIT');
+      return this.getGroupSnapshotSummary(snapshotId);
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  getGroupSnapshotSummary(id) {
+    const row = this.db.prepare('SELECT * FROM group_snapshots WHERE id = ?').get(Number(id));
+    return row ? { ...row, complete: Boolean(row.complete) } : null;
+  }
+
+  listGroupSnapshots(groupId, limit = 50) {
+    const bounded = Math.max(1, Math.min(100, Math.trunc(Number(limit) || 50)));
+    return this.db.prepare(
+      'SELECT * FROM group_snapshots WHERE group_id = ? ORDER BY created_at DESC, id DESC LIMIT ?',
+    ).all(Number(groupId), bounded).map((row) => ({ ...row, complete: Boolean(row.complete) }));
+  }
+
+  getGroupSnapshot(id) {
+    const snapshot = this.getGroupSnapshotSummary(id);
+    if (!snapshot) return null;
+    const roles = this.db.prepare('SELECT role_id AS id, name, rank FROM group_snapshot_roles WHERE snapshot_id = ? ORDER BY rank ASC').all(Number(id));
+    const members = this.db.prepare(
+      'SELECT user_id AS userId, username, display_name AS displayName, role_id AS roleId, role_name AS roleName, rank FROM group_snapshot_members WHERE snapshot_id = ? ORDER BY user_id ASC',
+    ).all(Number(id));
+    return { snapshot, roles, members };
+  }
+
+  compareGroupSnapshots(groupId, fromId, toId) {
+    const from = this.getGroupSnapshot(fromId);
+    const to = this.getGroupSnapshot(toId);
+    if (!from || !to || from.snapshot.group_id !== Number(groupId) || to.snapshot.group_id !== Number(groupId)) return null;
+    const before = new Map(from.members.map((member) => [Number(member.userId), member]));
+    const after = new Map(to.members.map((member) => [Number(member.userId), member]));
+    const added = [];
+    const removed = [];
+    const changed = [];
+    let unchanged = 0;
+    for (const [userId, current] of after) {
+      const previous = before.get(userId);
+      if (!previous) {
+        added.push(current);
+      } else if (
+        Number(previous.roleId ?? 0) !== Number(current.roleId ?? 0) ||
+        String(previous.roleName ?? '') !== String(current.roleName ?? '') ||
+        Number(previous.rank ?? -1) !== Number(current.rank ?? -1)
+      ) {
+        changed.push({ userId, username: current.username ?? previous.username, before: previous, after: current });
+      } else {
+        unchanged += 1;
+      }
+    }
+    for (const [userId, previous] of before) {
+      if (!after.has(userId)) removed.push(previous);
+    }
+    return {
+      from: from.snapshot,
+      to: to.snapshot,
+      totals: { added: added.length, removed: removed.length, changed: changed.length, unchanged },
+      added,
+      removed,
+      changed,
+    };
+  }
+
+  // ---------- staff activity ----------
+  listStaffActivity(groupId, { since, limit = 100 } = {}) {
+    const bounded = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 100)));
+    return this.db.prepare(
+      `SELECT actor_id, actor_name,
+        COUNT(*) AS total_actions,
+        SUM(CASE WHEN action_type = 'ChangeRank' THEN 1 ELSE 0 END) AS rank_changes,
+        SUM(CASE WHEN action_type IN ('RemoveMember', 'BanMember') THEN 1 ELSE 0 END) AS removals,
+        SUM(CASE WHEN flagged = 1 THEN 1 ELSE 0 END) AS flagged_actions,
+        SUM(CASE WHEN revert_status IN ('reverted', 'restored') THEN 1 ELSE 0 END) AS reverted_actions,
+        MAX(created_at) AS last_action_at
+       FROM actions
+       WHERE group_id = ? AND actor_id IS NOT NULL AND created_at >= ?
+       GROUP BY actor_id, actor_name
+       ORDER BY total_actions DESC, last_action_at DESC
+       LIMIT ?`,
+    ).all(Number(groupId), since ?? '1970-01-01T00:00:00.000Z', bounded);
+  }
+
+  // ---------- two-person approval queue ----------
+  createApproval({ groupId, operation, payload, preview = null, requesterId, requesterUsername, expiresAt }) {
+    const ts = nowIso();
+    const result = this.db.prepare(
+      'INSERT INTO approvals (group_id, operation, payload, preview, requester_id, requester_username, status, created_at, expires_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(Number(groupId), String(operation), JSON.stringify(payload), preview === null ? null : JSON.stringify(preview), Number(requesterId), String(requesterUsername), 'pending', ts, expiresAt, ts);
+    return this.getApproval(Number(result.lastInsertRowid));
+  }
+
+  claimApproval(id, { approverId, approverUsername }) {
+    const ts = nowIso();
+    const result = this.db.prepare(
+      "UPDATE approvals SET status = 'processing', approver_id = ?, approver_username = ?, updated_at = ? WHERE id = ? AND status = 'pending' AND expires_at > ?",
+    ).run(Number(approverId), String(approverUsername), ts, Number(id), ts);
+    return Number(result.changes) === 1;
+  }
+
+  getApproval(id) {
+    const row = this.db.prepare('SELECT * FROM approvals WHERE id = ?').get(Number(id));
+    if (!row) return null;
+    return { ...row, payload: safeJsonParse(row.payload, null), preview: safeJsonParse(row.preview, null), result: safeJsonParse(row.result, null) };
+  }
+
+  listApprovals({ groupId, status, limit = 100 } = {}) {
+    this.db.prepare("UPDATE approvals SET status = 'expired', updated_at = ?, decided_at = ? WHERE status = 'pending' AND expires_at <= ?").run(nowIso(), nowIso(), nowIso());
+    const where = [];
+    const args = [];
+    if (groupId !== undefined && groupId !== null && groupId !== '') { where.push('group_id = ?'); args.push(Number(groupId)); }
+    if (status) { where.push('status = ?'); args.push(String(status)); }
+    const clause = where.length ? ' WHERE ' + where.join(' AND ') : '';
+    const bounded = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 100)));
+    return this.db.prepare('SELECT id FROM approvals' + clause + ' ORDER BY created_at DESC, id DESC LIMIT ?').all(...args, bounded)
+      .map((row) => this.getApproval(row.id));
+  }
+
+  updateApproval(id, patch = {}) {
+    const fields = [];
+    const values = [];
+    if (patch.status !== undefined) { fields.push('status = ?'); values.push(String(patch.status)); }
+    if (patch.approverId !== undefined) { fields.push('approver_id = ?'); values.push(patch.approverId === null ? null : Number(patch.approverId)); }
+    if (patch.approverUsername !== undefined) { fields.push('approver_username = ?'); values.push(patch.approverUsername); }
+    if (patch.decisionNote !== undefined) { fields.push('decision_note = ?'); values.push(patch.decisionNote); }
+    if (patch.result !== undefined) { fields.push('result = ?'); values.push(JSON.stringify(patch.result)); }
+    if (patch.preview !== undefined) { fields.push('preview = ?'); values.push(JSON.stringify(patch.preview)); }
+    if (patch.decidedAt !== undefined) { fields.push('decided_at = ?'); values.push(patch.decidedAt); }
+    if (!fields.length) return this.getApproval(id);
+    fields.push('updated_at = ?'); values.push(nowIso(), Number(id));
+    this.db.prepare('UPDATE approvals SET ' + fields.join(', ') + ' WHERE id = ?').run(...values);
+    return this.getApproval(id);
+  }
+
+  migrateCredentialStorage() {
+    const rows = this.db.prepare('SELECT id, api_key, cookie FROM groups').all();
+    const update = this.db.prepare('UPDATE groups SET api_key = ?, cookie = ?, updated_at = ? WHERE id = ?');
+    for (const row of rows) {
+      const apiKey = row.api_key && !isEncryptedSecret(row.api_key) ? encryptSecret(row.api_key) : row.api_key;
+      const cookie = row.cookie && !isEncryptedSecret(row.cookie) ? encryptSecret(row.cookie) : row.cookie;
+      if (apiKey !== row.api_key || cookie !== row.cookie) update.run(apiKey, cookie, nowIso(), row.id);
+    }
+  }
+
+  listBackups() {
+    if (this.file === ':memory:') return [];
+    const backupDir = path.join(path.dirname(this.file), 'backups');
+    if (!fs.existsSync(backupDir)) return [];
+    return fs.readdirSync(backupDir)
+      .filter((name) => /^revert-bot-.*\.db$/.test(name))
+      .map((name) => {
+        const fullPath = path.join(backupDir, name);
+        const stat = fs.statSync(fullPath);
+        return { name, sizeBytes: stat.size, createdAt: stat.mtime.toISOString() };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  createBackup({ retention = 10 } = {}) {
+    if (this.file === ':memory:') throw new Error('In-memory databases cannot be backed up');
+    const backupDir = path.join(path.dirname(this.file), 'backups');
+    fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('.', '');
+    let name = 'revert-bot-' + stamp + '.db';
+    let destination = path.join(backupDir, name);
+    let suffix = 1;
+    while (fs.existsSync(destination)) {
+      name = 'revert-bot-' + stamp + '-' + suffix++ + '.db';
+      destination = path.join(backupDir, name);
+    }
+    const escapedPath = destination.replaceAll("'", "''");
+    this.db.exec("VACUUM INTO '" + escapedPath + "'");
+    try {
+      const check = new DatabaseSync(destination);
+      let healthy = false;
+      try {
+        const rows = check.prepare('PRAGMA quick_check').all();
+        healthy = rows.length === 1 && Object.values(rows[0])[0] === 'ok';
+      } finally {
+        check.close();
+      }
+      if (!healthy) throw new Error('Backup integrity check did not return ok');
+      fs.chmodSync(destination, 0o600);
+    } catch (err) {
+      try { fs.rmSync(destination, { force: true }); } catch { /* Preserve the original error. */ }
+      throw err;
+    }
+    const keep = Math.max(1, Math.min(100, Math.trunc(Number(retention) || 10)));
+    const backups = this.listBackups();
+    for (const stale of backups.slice(keep)) {
+      fs.rmSync(path.join(backupDir, stale.name), { force: true });
+    }
+    const stat = fs.statSync(destination);
+    return { name, sizeBytes: stat.size, createdAt: stat.mtime.toISOString(), integrity: 'ok' };
+  }
+
+  getDatabaseDiagnostics() {
+    let integrity = 'unknown';
+    let integrityDetails = [];
+    try {
+      integrityDetails = this.db.prepare('PRAGMA quick_check').all();
+      integrity = integrityDetails.length === 1 && Object.values(integrityDetails[0])[0] === 'ok' ? 'ok' : 'warning';
+    } catch (err) {
+      integrity = 'error';
+      integrityDetails = [{ error: err.message }];
+    }
+    let fileSizeBytes = null;
+    try {
+      if (this.file !== ':memory:') fileSizeBytes = fs.statSync(this.file).size;
+    } catch { /* In-memory or not-yet-created database. */ }
+    return {
+      integrity,
+      integrityDetails,
+      fileSizeBytes,
+      groupCount: this.db.prepare('SELECT COUNT(*) AS count FROM groups').get().count,
+      actionCount: this.db.prepare('SELECT COUNT(*) AS count FROM actions').get().count,
+      incidentCount: this.db.prepare('SELECT COUNT(*) AS count FROM incidents').get().count,
+      snapshotCount: this.db.prepare('SELECT COUNT(*) AS count FROM group_snapshots').get().count,
+      pendingApprovalCount: this.db.prepare("SELECT COUNT(*) AS count FROM approvals WHERE status = 'pending' AND expires_at > ?").get(nowIso()).count,
+    };
   }
 
   close() {
@@ -211,8 +788,8 @@ export class Store {
           Number(group.id),
           group.name ?? null,
           group.iconUrl ?? null,
-          group.apiKey ?? null,
-          group.cookie ?? null,
+          encryptSecret(group.apiKey ?? null),
+          encryptSecret(group.cookie ?? null),
           group.webhookUrl ?? null,
           group.enabled === false ? 0 : 1,
           JSON.stringify(policy),
@@ -228,8 +805,8 @@ export class Store {
         .run(
           group.name ?? existing.name ?? null,
           group.iconUrl ?? existing.iconUrl ?? null,
-          group.apiKey !== undefined ? group.apiKey : existing.apiKey,
-          group.cookie !== undefined ? group.cookie : existing.cookie,
+          encryptSecret(group.apiKey !== undefined ? group.apiKey : existing.apiKey),
+          encryptSecret(group.cookie !== undefined ? group.cookie : existing.cookie),
           group.webhookUrl !== undefined ? group.webhookUrl : existing.webhookUrl,
           group.enabled === undefined ? (existing.enabled ? 1 : 0) : group.enabled ? 1 : 0,
           JSON.stringify(policy),
@@ -267,7 +844,10 @@ export class Store {
   deleteGroup(id) {
     const numeric = Number(id);
     this.db.prepare('DELETE FROM groups WHERE id = ?').run(numeric);
-    for (const table of ['roles', 'members', 'actions', 'alerts', 'reverts', 'recovery', 'incident_archive']) {
+    this.db.prepare('DELETE FROM incident_events WHERE incident_id IN (SELECT id FROM incidents WHERE group_id = ?)').run(numeric);
+    this.db.prepare('DELETE FROM group_snapshot_members WHERE snapshot_id IN (SELECT id FROM group_snapshots WHERE group_id = ?)').run(numeric);
+    this.db.prepare('DELETE FROM group_snapshot_roles WHERE snapshot_id IN (SELECT id FROM group_snapshots WHERE group_id = ?)').run(numeric);
+    for (const table of ['roles', 'members', 'actions', 'alerts', 'reverts', 'recovery', 'incident_archive', 'incidents', 'approvals', 'group_snapshots']) {
       this.db.prepare(`DELETE FROM ${table} WHERE group_id = ?`).run(numeric);
     }
     this.db.prepare('DELETE FROM settings WHERE key = ?').run(`incident.draft.${numeric}`);
@@ -651,8 +1231,8 @@ function hydrateGroup(row) {
     id: row.id,
     name: row.name,
     iconUrl: row.icon_url,
-    apiKey: row.api_key,
-    cookie: row.cookie,
+    apiKey: decryptSecret(row.api_key),
+    cookie: decryptSecret(row.cookie),
     webhookUrl: row.webhook_url,
     enabled: Boolean(row.enabled),
     policy: { ...DEFAULT_POLICY, ...(safeJsonParse(row.policy, {}) ?? {}) },

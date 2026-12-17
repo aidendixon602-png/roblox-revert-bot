@@ -134,11 +134,33 @@ async function boot() {
     return;
   }
   state.user = me.user;
+  applyNavigationAccess();
   $('#login-view').classList.add('hidden');
   $('#app-view').classList.remove('hidden');
   await loadGroups();
   await refreshBadge();
   route();
+}
+
+function applyNavigationAccess() {
+  const role = state.user?.role;
+  const isOwner = role === 'owner';
+  const isAdministrator = isOwner || role === 'administrator';
+  const hidden = {
+    access: !isOwner,
+    diagnostics: !isAdministrator,
+    backups: !isOwner,
+    'api-tokens': !isOwner,
+    settings: !isAdministrator,
+    ranking: !isAdministrator,
+    protection: !isAdministrator,
+    joingate: !isAdministrator,
+  };
+  for (const [page, shouldHide] of Object.entries(hidden)) {
+    const link = document.querySelector('[data-nav="' + page + '"]');
+    if (link) link.classList.toggle('hidden', shouldHide);
+  }
+  $('#panic-btn').classList.toggle('hidden', !isAdministrator);
 }
 
 function showLogin() {
@@ -253,14 +275,22 @@ function openAddGroup() {
 // ---------------------------------------------------------------------------
 const ROUTES = {
   overview: { title: 'Overview', sub: 'Health, activity and recent alerts', render: renderOverview },
+  incidents: { title: 'Incident Center', sub: 'Correlated security events, response timelines, and resolution', render: renderIncidents },
+  approvals: { title: 'Approvals', sub: 'Review bulk actions before they reach Roblox', render: renderApprovals },
   audit: { title: 'Audit log', sub: 'Every group action, revertible in one click', render: renderAudit },
   incident: { title: 'Raid recovery', sub: 'Review historical actions and restore roles in small batches', render: renderIncident },
   members: { title: 'Members', sub: 'Search, filter and act on group members', render: renderMembers },
+  staff: { title: 'Staff activity', sub: 'Review staff actions and audit-backed activity patterns', render: renderStaffActivity },
+  snapshots: { title: 'Group snapshots', sub: 'Compare recorded membership and visible role assignments', render: renderSnapshots },
   ranking: { title: 'Ranking', sub: 'Bulk rank and kick tools', render: renderRanking },
   alerts: { title: 'Alerts', sub: 'Raid and abuse detections', render: renderAlerts },
   protection: { title: 'Protection', sub: 'Detection thresholds and automation', render: renderProtection },
   joingate: { title: 'Join gate', sub: 'Preventive screening for new members', render: renderJoinGate },
   settings: { title: 'Settings', sub: 'Credentials, API token and maintenance', render: renderSettings },
+  access: { title: 'Access control', sub: 'Manage dashboard accounts and review administrative access', render: renderAccessControl },
+  diagnostics: { title: 'Diagnostics', sub: 'Monitor health, group connections, and database integrity', render: renderDiagnostics },
+  backups: { title: 'Database backups', sub: 'Create and review consistent local SQLite backups', render: renderBackups },
+  'api-tokens': { title: 'API tokens', sub: 'Create restricted credentials for integrations and scripts', render: renderApiTokens },
 };
 
 function route() {
@@ -850,7 +880,7 @@ async function renderMembers() {
     host.innerHTML = `
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Member</th><th>User ID</th><th>Rank</th><th>Last synced</th><th style="width:150px"></th></tr></thead>
+          <thead><tr><th>Member</th><th>User ID</th><th>Rank</th><th>Last synced</th><th style="width:230px"></th></tr></thead>
           <tbody>
             ${members
               .map(
@@ -860,6 +890,7 @@ async function renderMembers() {
                   <td>${esc(m.roleName ?? '—')} <span class="tag-rank">${m.rank ?? ''}</span></td>
                   <td class="small muted">${timeAgo(m.lastSyncedAt)}</td>
                   <td>
+                    <button class="btn btn-sm" data-profile-user="${m.userId}" data-name="${esc(m.username ?? m.displayName ?? m.userId)}">Profile</button>
                     <button class="btn btn-sm" data-rank-user="${m.userId}" data-name="${esc(m.username ?? '')}">Rank</button>
                     <button class="btn btn-sm btn-danger" data-kick-user="${m.userId}" data-name="${esc(m.username ?? '')}">Kick</button>
                   </td>
@@ -872,7 +903,10 @@ async function renderMembers() {
       <p class="muted small" style="margin-top:10px">${total} cached member(s)${total > members.length ? ` · showing first ${members.length}` : ''}</p>
     `;
 
-    $$('[data-rank-user]', host).forEach((btn) =>
+    $('[data-profile-user]', host).forEach((btn) =>
+      btn.addEventListener('click', () => openMemberProfile(Number(btn.dataset.profileUser), btn.dataset.name)),
+    );
+        $('[data-rank-user]', host).forEach((btn) =>
       btn.addEventListener('click', () => openRankDialog([{ userId: Number(btn.dataset.rankUser) }], btn.dataset.name)),
     );
     $$('[data-kick-user]', host).forEach((btn) =>
@@ -903,6 +937,47 @@ async function renderMembers() {
   });
 
   await load();
+}
+
+async function openMemberProfile(userId, name) {
+  try {
+    const data = await api(`/api/groups/${state.groupId}/members/${userId}/roles`);
+    const roleRows = data.rolesListReturned
+      ? data.roles
+      : (data.highestRole ? [data.highestRole] : []);
+    openModal({
+      title: 'Member profile',
+      bodyHtml: `
+        <div class="row-between" style="gap:12px;flex-wrap:wrap">
+          <h3>${esc(name ?? 'Roblox member')}</h3>
+          <span class="chip">${data.rolesListReturned ? 'Roles returned by Open Cloud' : 'Role list unavailable'}</span>
+        </div>
+        <div class="card" style="margin-top:12px">
+          <div class="muted small">Roblox user ID</div>
+          <strong class="mono">${esc(data.userId)}</strong>
+          <div class="muted small" style="margin-top:10px">Highest role</div>
+          <strong>${esc(data.highestRole?.name ?? (data.highestRole ? 'Role ' + data.highestRole.id : 'Unavailable'))}</strong>
+        </div>
+        <div style="margin-top:16px">
+          <h4>Group roles</h4>
+          <div class="stack" style="margin-top:8px;gap:8px">
+            ${roleRows.length ? roleRows.map((role) => `
+              <div class="row-between" style="padding:8px 0;border-bottom:1px solid var(--line)">
+                <div><strong>${esc(role.name ?? 'Role ' + role.id)}</strong><div class="muted small">Role ID ${esc(role.id)}</div></div>
+                <span class="tag-rank">${role.rank === null ? 'Rank unavailable' : 'Rank ' + esc(role.rank)}</span>
+              </div>`).join('') : '<div class="empty">Roblox did not return a role list for this member.</div>'}
+          </div>
+        </div>
+        ${!data.rolesListReturned ? '<div class="warn-box" style="margin-top:12px">Open Cloud did not include the full roles array. This view cannot confirm that the member has no additional roles.</div>' : ''}
+      `,
+      footerHtml: '<button class="btn" data-close-modal>Close</button>',
+      onMount: () => {
+        $('[data-close-modal]', $('#modal-root')).forEach((el) => el.addEventListener('click', closeModal));
+      },
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
 }
 
 async function kickUser(userId, name) {
@@ -1414,6 +1489,7 @@ async function renderSettings() {
           : ''
       }
 
+      ${state.user?.role === 'owner' ? `
       <div class="card">
         <h3>Bot API token</h3>
         <p class="muted small">Use this to rank members from a Discord bot or script. Send it as <code>Authorization: Bearer &lt;token&gt;</code>.</p>
@@ -1426,7 +1502,7 @@ async function renderSettings() {
   -H "Authorization: Bearer $TOKEN" \\
   -H "Content-Type: application/json" \\
   -d '{"groupId": ${state.groupId ?? 0}, "username": "Builderman", "rank": 5}'</pre>
-      </div>
+      </div>      ` : ''}
 
       <div class="card">
         <h3>Poll interval</h3>
@@ -1532,12 +1608,12 @@ async function renderSettings() {
     });
   }
 
-  $('#copy-token').addEventListener('click', async () => {
+  if ($('#copy-token')) $('#copy-token').addEventListener('click', async () => {
     await navigator.clipboard.writeText($('#api-token').value);
     toast('Token copied', 'success');
   });
 
-  $('#rotate-token').addEventListener('click', async () => {
+  if ($('#rotate-token')) $('#rotate-token').addEventListener('click', async () => {
     if (!confirm('Rotate the bot API token? Existing bots and scripts will stop working until updated.')) return;
     try {
       const result = await api('/api/settings/token/rotate', { method: 'POST', body: {} });
@@ -1568,6 +1644,755 @@ async function renderSettings() {
       toast(err.message, 'error');
     }
   });
+}
+
+// ---------------------------------------------------------------------------
+// Approval queue
+// ---------------------------------------------------------------------------
+async function renderApprovals() {
+  if (!state.groupId) return needGroup();
+  const view = $('#view');
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading approvals…</div>';
+  const data = await api('/api/approvals?groupId=' + state.groupId + '&limit=100');
+  const canRequest = ['owner', 'administrator', 'moderator'].includes(state.user?.role);
+  const canApprove = ['owner', 'administrator'].includes(state.user?.role);
+  const approvals = data.approvals ?? [];
+  const statusChip = (status) => ['completed','approved'].includes(status) ? 'good' : ['failed','rejected','stale','expired','unknown'].includes(status) ? 'bad' : status === 'pending' ? 'warning' : '';
+  view.innerHTML = `
+    ${canRequest ? `
+      <div class="card" style="margin-bottom:16px">
+        <h3>Submit an operation for approval</h3>
+        <p class="muted small">Bulk role changes and kicks require a second administrator. The exact target list is reviewed again before execution.</p><p class="warn-box small">Set-rank can replace a member’s other roles. Use Add or Remove a role whenever you need to preserve multi-role memberships.</p>
+        <form id="approval-create" style="margin-top:12px">
+          <div class="grid grid-2">
+            <div class="field"><label>Operation</label><select name="operation"><option value="add">Add a role to members</option><option value="remove">Remove a role from members</option><option value="rank">Set a member's rank (may replace other roles)</option><option value="kick">Kick members</option></select></div>
+            <div class="field"><label>Role ID <span class="muted">(for add/remove/set-rank)</span></label><input name="roleId" type="number" min="1" placeholder="Roblox group role ID" /></div>
+          </div>
+          <div class="field"><label>Members</label><textarea name="users" rows="4" placeholder="Enter Roblox user IDs or usernames, one per line or comma-separated" required></textarea></div>
+          <div class="row"><button class="btn btn-primary" type="submit">Submit for approval</button><span class="muted small">Up to 25 add/remove operations, 100 set-rank operations, or 50 kicks per request.</span></div>
+        </form>
+      </div>
+    ` : ''}
+    <div class="card">
+      <div class="row-between"><h3>Operation requests</h3><span class="muted small">${approvals.length} shown</span></div>
+      <div class="stack" style="margin-top:12px;gap:12px">
+        ${approvals.length ? approvals.map((approval) => {
+          const users = approval.payload?.users ?? [];
+          const targets = approval.preview?.entries ?? [];
+          const notes = targets.filter((entry) => !entry.ready);
+          return `
+            <div class="card" style="padding:14px">
+              <div class="row-between" style="gap:12px;flex-wrap:wrap">
+                <div><strong>Request #${approval.id} · ${esc(approval.operation.toUpperCase())}</strong><div class="muted small">${esc(approval.group_name ?? 'Group ' + approval.group_id)} · Requested by ${esc(approval.requester_username)}</div></div>
+                <span class="chip ${statusChip(approval.status)}">${esc(approval.status.replaceAll('_',' '))}</span>
+              </div>
+              <div class="muted small" style="margin-top:8px">${users.length} target(s) · ${approval.operation === 'kick' ? 'Member removal' : 'Role ID ' + esc(approval.payload?.roleId)} · Expires ${timeAgo(approval.expires_at)}</div>
+              <div class="small" style="margin-top:8px">Targets: ${targets.filter((entry) => entry.ready).map((entry) => esc(entry.username ?? entry.userId)).join(', ') || users.map(esc).join(', ')}</div>
+              ${approval.preview?.warning ? '<div class="warn-box small" style="margin-top:8px">' + esc(approval.preview.warning) + '</div>' : ''}
+              ${notes.length ? '<div class="warn-box small" style="margin-top:8px">Some submitted entries were skipped during the original preview.</div>' : ''}
+              ${approval.approver_username ? '<div class="muted small" style="margin-top:6px">Reviewed by ' + esc(approval.approver_username) + (approval.decision_note ? ' · ' + esc(approval.decision_note) : '') + '</div>' : ''}
+              ${approval.result?.results ? '<div class="muted small" style="margin-top:6px">Results: ' + approval.result.results.map((result) => esc(result.username ?? result.userId) + ' ' + esc(result.status ?? (result.ok ? 'success' : 'failed'))).join(' · ') + '</div>' : ''}
+              ${approval.status === 'pending' ? `
+                <div class="row" style="margin-top:10px">
+                  ${canApprove && approval.requester_id !== state.user?.id ? '<button class="btn btn-primary btn-sm approval-approve" data-id="' + approval.id + '">Approve and execute</button><button class="btn btn-sm approval-reject" data-id="' + approval.id + '">Reject</button>' : ''}
+                  ${approval.requester_id === state.user?.id ? '<button class="btn btn-sm approval-cancel" data-id="' + approval.id + '">Cancel request</button>' : ''}
+                </div>
+              ` : ''}
+            </div>`;
+        }).join('') : '<div class="empty">No operation requests for this group.</div>'}
+      </div>
+    </div>
+    <div class="warn-box" style="margin-top:12px">Approval does not guarantee success. Roblox permissions, group membership, watchlists, credentials, and role details are checked again. Unknown outcomes must be verified on Roblox before retrying.</div>
+  `;
+
+  const form = $('#approval-create');
+  if (form) form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(form).entries());
+    const users = String(values.users).split(/[\n,]+/).map((value) => value.trim()).filter(Boolean);
+    const payload = { operation: values.operation, users };
+    if (values.operation !== 'kick') payload.roleId = Number(values.roleId);
+    try {
+      await api('/api/groups/' + state.groupId + '/approvals', { method: 'POST', body: payload });
+      toast('Approval request submitted', 'success');
+      await renderApprovals();
+    } catch (err) { toast(err.message, 'error'); }
+  });
+
+  $('.approval-approve').forEach((button) => button.addEventListener('click', async () => {
+    if (!confirm('Approve this request and execute the reviewed operation on Roblox?')) return;
+    const note = prompt('Optional approval note:') ?? '';
+    try {
+      const result = await api('/api/approvals/' + button.dataset.id + '/approve', { method: 'POST', body: { note } });
+      toast('Approval processed: ' + result.approval.status, result.approval.status === 'completed' ? 'success' : 'error', 6000);
+      await renderApprovals();
+    } catch (err) { toast(err.message, 'error'); await renderApprovals(); }
+  }));
+
+  $('.approval-reject').forEach((button) => button.addEventListener('click', async () => {
+    const note = prompt('Reason for rejecting this request:') ?? '';
+    if (!confirm('Reject this operation request?')) return;
+    try {
+      await api('/api/approvals/' + button.dataset.id + '/reject', { method: 'POST', body: { note } });
+      toast('Request rejected', 'success');
+      await renderApprovals();
+    } catch (err) { toast(err.message, 'error'); }
+  }));
+
+  $('.approval-cancel').forEach((button) => button.addEventListener('click', async () => {
+    if (!confirm('Cancel this pending request?')) return;
+    try {
+      await api('/api/approvals/' + button.dataset.id + '/cancel', { method: 'POST', body: {} });
+      toast('Request cancelled', 'success');
+      await renderApprovals();
+    } catch (err) { toast(err.message, 'error'); }
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// Group snapshots
+// ---------------------------------------------------------------------------
+async function renderSnapshots() {
+  if (!state.groupId) return needGroup();
+  const view = $('#view');
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading group snapshots…</div>';
+  const data = await api('/api/groups/' + state.groupId + '/snapshots?limit=100');
+  const snapshots = data.snapshots ?? [];
+  const canCapture = ['owner', 'administrator'].includes(state.user?.role);
+  const selectedFrom = snapshots[1]?.id ?? '';
+  const selectedTo = snapshots[0]?.id ?? '';
+  view.innerHTML = `
+    <div class="row-between" style="gap:12px;flex-wrap:wrap;margin-bottom:14px">
+      <p class="muted small">A snapshot is created after a group member sync. Partial syncs are labelled incomplete and should not be treated as a full membership record.</p>
+      ${canCapture ? '<button class="btn btn-primary" id="snapshot-capture">↻ Sync and capture</button>' : ''}
+    </div>
+    <div class="card">
+      <div class="row-between"><h3>Snapshot history</h3><span class="muted small">${snapshots.length} saved</span></div>
+      <div class="table-wrap" style="margin-top:12px">
+        <table>
+          <thead><tr><th>Snapshot</th><th>Captured</th><th>Members</th><th>Roles</th><th>Status</th><th>Source</th></tr></thead>
+          <tbody>
+            ${snapshots.length ? snapshots.map((snapshot) => `
+              <tr>
+                <td><strong>#${snapshot.id}</strong><div class="muted small">${esc(snapshot.note ?? '')}</div></td>
+                <td class="small">${esc(fmtDateTime(snapshot.created_at))}</td>
+                <td>${esc(snapshot.member_count)}</td>
+                <td>${esc(snapshot.role_count)}</td>
+                <td><span class="chip ${snapshot.complete ? 'good' : 'warning'}">${snapshot.complete ? 'Complete member list' : 'Partial member list'}</span></td>
+                <td class="small muted">${esc(snapshot.source)}</td>
+              </tr>`).join('') : '<tr><td colspan="6"><div class="empty">No snapshots yet. Run a group sync to capture the first snapshot.</div></td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h3>Compare snapshots</h3>
+      <p class="muted small">Compare members added or removed and changes to the highest visible role assignment.</p>
+      ${snapshots.length >= 2 ? `
+        <div class="grid grid-2" style="margin-top:12px">
+          <div class="field"><label>Older snapshot</label><select id="snapshot-from">${snapshots.map((snapshot) => '<option value="' + snapshot.id + '" ' + (snapshot.id === selectedFrom ? 'selected' : '') + '>#' + snapshot.id + ' · ' + esc(fmtDateTime(snapshot.created_at)) + '</option>').join('')}</select></div>
+          <div class="field"><label>Newer snapshot</label><select id="snapshot-to">${snapshots.map((snapshot) => '<option value="' + snapshot.id + '" ' + (snapshot.id === selectedTo ? 'selected' : '') + '>#' + snapshot.id + ' · ' + esc(fmtDateTime(snapshot.created_at)) + '</option>').join('')}</select></div>
+        </div>
+        <button class="btn btn-primary" id="snapshot-compare" style="margin-top:12px">Compare selected snapshots</button>
+        <div id="snapshot-diff" style="margin-top:14px"></div>
+      ` : '<div class="empty" style="margin-top:12px">At least two snapshots are needed to compare group changes.</div>'}
+    </div>
+    <div class="warn-box" style="margin-top:14px">Role coverage is the highest role exposed by the member-list endpoint. Roblox multi-role memberships may contain additional roles that this snapshot does not enumerate. Do not use these snapshots as a complete multi-role restore source.</div>
+  `;
+
+  if ($('#snapshot-capture')) $('#snapshot-capture').addEventListener('click', async () => {
+    if (!confirm('Sync the selected group and capture a new membership snapshot? This performs read-only Roblox API requests.')) return;
+    const button = $('#snapshot-capture');
+    button.disabled = true;
+    button.textContent = 'Syncing…';
+    try {
+      const result = await api('/api/groups/' + state.groupId + '/sync?pages=100', { method: 'POST', body: {} });
+      toast(result.snapshotComplete ? 'Complete member snapshot captured' : 'Partial snapshot captured. More pages remain.', result.snapshotComplete ? 'success' : 'info', 6000);
+      await renderSnapshots();
+    } catch (err) {
+      toast(err.message, 'error', 6000);
+      button.disabled = false;
+      button.textContent = '↻ Sync and capture';
+    }
+  });
+
+  if ($('#snapshot-compare')) $('#snapshot-compare').addEventListener('click', async () => {
+    const from = $('#snapshot-from').value;
+    const to = $('#snapshot-to').value;
+    if (from === to) return toast('Choose two different snapshots', 'error');
+    const result = await api('/api/groups/' + state.groupId + '/snapshots/compare?from=' + encodeURIComponent(from) + '&to=' + encodeURIComponent(to));
+    const incomplete = !result.from.complete || !result.to.complete;
+    $('#snapshot-diff').innerHTML = `
+      ${incomplete ? '<div class="warn-box small">At least one snapshot is partial. The comparison covers only members captured in those sync pages.</div>' : ''}
+      <div class="grid grid-4" style="margin-top:10px">
+        ${statCard('Added', result.totals.added, 'members')}
+        ${statCard('Removed', result.totals.removed, 'members')}
+        ${statCard('Role changes', result.totals.changed, 'highest visible role')}
+        ${statCard('Unchanged', result.totals.unchanged, 'members')}
+      </div>
+      <div class="stack" style="margin-top:12px;gap:12px">
+        ${result.added.length ? '<div><h4>Added members</h4><div class="small">' + result.added.map((member) => esc(member.username ?? member.userId) + ' · ' + esc(member.userId)).join('<br>') + '</div></div>' : ''}
+        ${result.removed.length ? '<div><h4>Removed members</h4><div class="small">' + result.removed.map((member) => esc(member.username ?? member.userId) + ' · ' + esc(member.userId)).join('<br>') + '</div></div>' : ''}
+        ${result.changed.length ? '<div><h4>Visible role changes</h4><div class="stack small">' + result.changed.map((item) => '<div>' + esc(item.username ?? item.userId) + ' · ' + esc(item.userId) + '<div class="muted">' + esc(item.before.roleName ?? item.before.roleId ?? 'Unknown') + ' → ' + esc(item.after.roleName ?? item.after.roleId ?? 'Unknown') + '</div></div>').join('') + '</div></div>' : ''}
+        ${!result.totals.added && !result.totals.removed && !result.totals.changed ? '<div class="empty">No membership or visible-role differences were found.</div>' : ''}
+      </div>
+    `;
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Staff activity
+// ---------------------------------------------------------------------------
+async function renderStaffActivity() {
+  if (!state.groupId) return needGroup();
+  const view = $('#view');
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading staff activity…</div>';
+  const days = Number(new URLSearchParams(location.hash.split('?')[1] ?? '').get('days')) || 30;
+  const data = await api('/api/groups/' + state.groupId + '/staff-activity?days=' + days);
+  view.innerHTML = `
+    <div class="row-between" style="margin-bottom:14px;flex-wrap:wrap">
+      <p class="muted small">Activity is calculated from recorded Roblox audit entries. High activity alone is not evidence of abuse.</p>
+      <select id="staff-days"><option value="7" ${days===7?'selected':''}>Last 7 days</option><option value="30" ${days===30?'selected':''}>Last 30 days</option><option value="90" ${days===90?'selected':''}>Last 90 days</option><option value="365" ${days===365?'selected':''}>Last year</option></select>
+    </div>
+    <div class="grid grid-4">
+      ${statCard('Staff accounts', data.staff.length, 'with recorded activity')}
+      ${statCard('Total actions', data.totals.actions, 'recorded in window')}
+      ${statCard('Rank changes', data.totals.rankChanges, 'promotions and demotions')}
+      ${statCard('Flagged actions', data.totals.flagged, 'matched a protection finding', data.totals.flagged ? 'bad' : '')}
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h3>Staff activity</h3>
+      <div class="table-wrap" style="margin-top:12px">
+        <table><thead><tr><th>Actor</th><th>Total actions</th><th>Rank changes</th><th>Removals</th><th>Flagged</th><th>Reverted</th><th>Last action</th><th></th></tr></thead>
+        <tbody>${data.staff.length ? data.staff.map((row) => `
+          <tr>
+            <td><strong>${esc(row.actor_name ?? 'Unknown actor')}</strong><div class="muted small">User ID ${esc(row.actor_id)}</div></td>
+            <td>${esc(row.total_actions)}</td><td>${esc(row.rank_changes)}</td><td>${esc(row.removals)}</td>
+            <td><span class="chip ${row.flagged_actions ? 'warning' : ''}">${esc(row.flagged_actions)}</span></td>
+            <td>${esc(row.reverted_actions)}</td><td class="small muted">${timeAgo(row.last_action_at)}</td>
+            <td><button class="btn btn-sm staff-audit" data-id="${row.actor_id}">View audit</button></td>
+          </tr>`).join('') : '<tr><td colspan="8"><div class="empty">No staff actions found in this period.</div></td></tr>'}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+  $('#staff-days').addEventListener('change', (event) => { location.hash = '#/staff?days=' + event.target.value; });
+  $('.staff-audit').forEach((button) => button.addEventListener('click', () => {
+    location.hash = '#/audit?actorId=' + button.dataset.id;
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// Incident Center
+// ---------------------------------------------------------------------------
+async function renderIncidents() {
+  const view = $('#view');
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading incidents…</div>';
+  const params = new URLSearchParams();
+  if (state.groupId) params.set('groupId', state.groupId);
+  const [data, statusFilter, severityFilter] = await Promise.all([
+    api('/api/incidents' + (params.toString() ? '?' + params.toString() : '')),
+    Promise.resolve(''),
+    Promise.resolve(''),
+  ]);
+  const incidents = data.incidents ?? [];
+  view.innerHTML = `
+    <div class="row-between" style="margin-bottom:14px;gap:12px;flex-wrap:wrap">
+      <div class="muted small">${data.total} incident(s) recorded for the selected scope.</div>
+      <div class="row">
+        <select id="incident-status-filter">
+          <option value="">All statuses</option><option value="open">Open</option><option value="investigating">Investigating</option><option value="contained">Contained</option><option value="resolved">Resolved</option><option value="false_positive">False positive</option>
+        </select>
+        <select id="incident-severity-filter">
+          <option value="">All severity</option><option value="critical">Critical</option><option value="warning">Warning</option><option value="info">Info</option>
+        </select>
+      </div>
+    </div>
+    <div class="card">
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Incident</th><th>Group</th><th>Severity</th><th>Status</th><th>Last activity</th><th></th></tr></thead>
+          <tbody id="incident-table-body">
+            ${incidents.length ? incidents.map((incident) => `
+              <tr>
+                <td><strong>#${incident.id} · ${esc(incident.title)}</strong><div class="muted small">${incident.actor_id ? 'Actor ' + esc(incident.actor_id) : 'Group activity'}${incident.target_id ? ' · Target ' + esc(incident.target_id) : ''}</div></td>
+                <td>${esc(incident.group_name ?? 'Group ' + incident.group_id)}</td>
+                <td><span class="chip ${incident.severity === 'critical' ? 'bad' : incident.severity === 'warning' ? 'warning' : ''}">${esc(incident.severity)}</span></td>
+                <td><span class="chip ${['resolved','false_positive'].includes(incident.status) ? 'good' : ''}">${esc(incident.status.replaceAll('_',' '))}</span></td>
+                <td class="small muted">${timeAgo(incident.last_seen)}</td>
+                <td><button class="btn btn-sm incident-open" data-id="${incident.id}">Review</button></td>
+              </tr>`).join('') : '<tr><td colspan="6"><div class="empty">No incidents yet. New detections will be grouped here automatically.</div></td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  const applyFilters = () => {
+    const status = $('#incident-status-filter').value;
+    const severity = $('#incident-severity-filter').value;
+    $('#incident-table-body tr').forEach((row) => {
+      const text = row.textContent.toLowerCase();
+      const statusOk = !status || text.includes(status.replaceAll('_', ' '));
+      const severityOk = !severity || text.includes(severity);
+      row.classList.toggle('hidden', !statusOk || !severityOk);
+    });
+  };
+  $('#incident-status-filter').addEventListener('change', applyFilters);
+  $('#incident-severity-filter').addEventListener('change', applyFilters);
+  $('.incident-open').forEach((button) => button.addEventListener('click', () => openIncidentDetail(Number(button.dataset.id))));
+}
+
+async function openIncidentDetail(id) {
+  try {
+    const data = await api('/api/incidents/' + id);
+    const incident = data.incident;
+    const canManage = ['owner', 'administrator'].includes(state.user?.role);
+    openModal({
+      title: 'Incident #' + incident.id,
+      bodyHtml: `
+        <div class="row-between" style="gap:8px;flex-wrap:wrap">
+          <span class="chip ${incident.severity === 'critical' ? 'bad' : incident.severity === 'warning' ? 'warning' : ''}">${esc(incident.severity)}</span>
+          <span class="chip">${esc(incident.status.replaceAll('_',' '))}</span>
+        </div>
+        <h3 style="margin-top:12px">${esc(incident.title)}</h3>
+        <p class="muted small">${esc(incident.group_name ?? 'Group ' + incident.group_id)} · First seen ${esc(fmtDateTime(incident.first_seen))} · Last seen ${esc(fmtDateTime(incident.last_seen))}</p>
+        <div class="card" style="margin-top:12px">
+          <div class="small">${esc(incident.detail ?? 'No additional detail.')}</div>
+          <div class="muted small" style="margin-top:8px">${incident.actor_id ? 'Actor ID: ' + esc(incident.actor_id) : ''}${incident.target_id ? ' · Target ID: ' + esc(incident.target_id) : ''}</div>
+          ${incident.assigned_username ? '<div class="muted small" style="margin-top:6px">Assigned to ' + esc(incident.assigned_username) + '</div>' : ''}
+        </div>
+        ${canManage ? `
+          <div class="field" style="margin-top:12px">
+            <label>Incident status</label>
+            <select id="incident-detail-status">
+              <option value="open" ${incident.status === 'open' ? 'selected' : ''}>Open</option>
+              <option value="investigating" ${incident.status === 'investigating' ? 'selected' : ''}>Investigating</option>
+              <option value="contained" ${incident.status === 'contained' ? 'selected' : ''}>Contained</option>
+              <option value="resolved" ${incident.status === 'resolved' ? 'selected' : ''}>Resolved</option>
+              <option value="false_positive" ${incident.status === 'false_positive' ? 'selected' : ''}>False positive</option>
+            </select>
+          </div>
+          <div class="field"><label>Resolution summary</label><textarea id="incident-resolution" rows="3" maxlength="2000" placeholder="Record how the incident was handled…">${esc(incident.resolution ?? '')}</textarea></div>
+        ` : (incident.resolution ? '<div class="card" style="margin-top:12px"><strong>Resolution</strong><p class="small">' + esc(incident.resolution) + '</p></div>' : '')}
+        <div style="margin-top:16px"><h4>Timeline</h4>
+          <div class="stack" style="margin-top:8px;gap:8px">
+            ${data.events.map((event) => `
+              <div style="border-left:2px solid var(--line);padding:4px 0 6px 12px">
+                <div class="row-between"><strong class="small">${esc(event.event_type.replaceAll('_',' '))}</strong><span class="muted small">${timeAgo(event.created_at)}</span></div>
+                <p class="small muted" style="margin:4px 0 0">${esc(event.detail ?? '')}</p>
+                ${event.action_id ? '<span class="muted small">Audit action #' + esc(event.action_id) + '</span>' : ''}
+              </div>`).join('')}
+          </div>
+        </div>
+        ${canManage ? `
+          <div class="field" style="margin-top:16px"><label>Add responder note</label><textarea id="incident-note" rows="3" maxlength="2000" placeholder="Document an investigation step or finding…"></textarea></div>
+        ` : ''}
+      `,
+      footerHtml: `
+        <button class="btn" data-close-modal>Close</button>
+        ${canManage ? '<button class="btn" id="incident-save">Save incident</button><button class="btn btn-primary" id="incident-add-note">Add note</button>' : ''}
+      `,
+      onMount: () => {
+        $('[data-close-modal]', $('#modal-root')).forEach((el) => el.addEventListener('click', closeModal));
+        if (!canManage) return;
+        $('#incident-save').addEventListener('click', async () => {
+          try {
+            await api('/api/incidents/' + id, { method: 'PATCH', body: { status: $('#incident-detail-status').value, resolution: $('#incident-resolution').value } });
+            toast('Incident updated', 'success');
+            closeModal();
+            renderIncidents();
+          } catch (err) { toast(err.message, 'error'); }
+        });
+        $('#incident-add-note').addEventListener('click', async () => {
+          try {
+            await api('/api/incidents/' + id + '/notes', { method: 'POST', body: { note: $('#incident-note').value } });
+            toast('Responder note added', 'success');
+            closeModal();
+            openIncidentDetail(id);
+          } catch (err) { toast(err.message, 'error'); }
+        });
+      },
+    });
+  } catch (err) { toast(err.message, 'error'); }
+}
+
+// ---------------------------------------------------------------------------
+// Scoped API tokens
+// ---------------------------------------------------------------------------
+async function renderApiTokens() {
+  const view = $('#view');
+  if (state.user?.role !== 'owner') {
+    view.innerHTML = '<div class="danger-box">Only the Owner account can create or revoke API tokens.</div>';
+    return;
+  }
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading API tokens…</div>';
+  const [tokenData, groups] = await Promise.all([
+    api('/api/admin/api-tokens'),
+    api('/api/groups'),
+  ]);
+  view.innerHTML = `
+    <div class="card">
+      <h3>Create scoped token</h3>
+      <p class="muted small">Create a separate token for each integration. Secrets are shown once and only their hashes are saved.</p>
+      <form id="api-token-create" style="margin-top:12px">
+        <div class="grid grid-2">
+          <div class="field"><label>Token name</label><input name="name" required minlength="2" maxlength="48" placeholder="Discord security bot" /></div>
+          <div class="field"><label>Expiration</label><select name="expiresInDays"><option value="30">30 days</option><option value="90" selected>90 days</option><option value="180">180 days</option><option value="365">365 days</option><option value="0">Never expires</option></select></div>
+        </div>
+        <div class="field"><label>Allowed groups</label>
+          <select id="api-token-groups" multiple size="5" required>
+            ${groups.map((group) => '<option value="' + group.id + '">' + esc(group.name ?? 'Group ' + group.id) + ' · ' + group.id + '</option>').join('')}
+          </select>
+          <span class="hint">Hold Ctrl or Command to select more than one group.</span>
+        </div>
+        <div class="field"><label>Permissions</label>
+          <div class="row" style="gap:18px;flex-wrap:wrap">
+            <label class="row"><input type="checkbox" id="api-token-read" checked /> Read audit, roles, and group list</label>
+            <label class="row"><input type="checkbox" id="api-token-write" /> Preview and execute role operations</label>
+          </div>
+        </div>
+        <button class="btn btn-primary" type="submit">Create API token</button>
+      </form>
+      <div id="api-token-once" style="margin-top:12px"></div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <h3>Existing tokens</h3>
+      <div class="table-wrap" style="margin-top:12px">
+        <table><thead><tr><th>Token</th><th>Groups</th><th>Scopes</th><th>Expires</th><th>Last used</th><th>Status</th><th></th></tr></thead>
+        <tbody>
+          ${tokenData.tokens.length ? tokenData.tokens.map((token) => `
+            <tr>
+              <td><strong>${esc(token.name)}</strong><div class="muted small">rbx_••••••${esc(token.token_hint)} · #${token.id}</div></td>
+              <td class="small">${token.groupIds.map((id) => esc(groups.find((group) => group.id === id)?.name ?? id)).join(', ')}</td>
+              <td class="small">${esc(token.scopes.join(', '))}</td>
+              <td class="small">${token.expires_at ? esc(fmtDateTime(token.expires_at)) : 'Never'}</td>
+              <td class="small">${token.last_used_at ? esc(timeAgo(token.last_used_at)) : 'Never'}</td>
+              <td><span class="chip ${token.revoked_at ? 'bad' : 'good'}">${token.revoked_at ? 'Revoked' : 'Active'}</span></td>
+              <td>${token.revoked_at ? '' : '<button class="btn btn-sm btn-danger api-token-revoke" data-id="' + token.id + '">Revoke</button>'}</td>
+            </tr>`).join('') : '<tr><td colspan="7"><div class="empty">No scoped API tokens have been created.</div></td></tr>'}
+        </tbody></table>
+      </div>
+    </div>
+    <div class="warn-box" style="margin-top:14px">The legacy shared Bot API token remains available for existing integrations. Scoped tokens restrict both groups and read/write permissions. Migrate integrations to scoped tokens and rotate the legacy token when you are ready to retire it.</div>
+  `;
+
+  $('#api-token-create').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const groupIds = $('#api-token-groups option').filter((option) => option.selected).map((option) => Number(option.value));
+    const scopes = [];
+    if ($('#api-token-read').checked) scopes.push('read');
+    if ($('#api-token-write').checked) scopes.push('write');
+    if (!groupIds.length) return toast('Select at least one group', 'error');
+    if (!scopes.length) return toast('Select at least one permission scope', 'error');
+    const form = event.currentTarget;
+    const payload = {
+      name: new FormData(form).get('name'),
+      expiresInDays: Number(new FormData(form).get('expiresInDays')),
+      groupIds,
+      scopes,
+    };
+    try {
+      const result = await api('/api/admin/api-tokens', { method: 'POST', body: payload });
+      $('#api-token-once').innerHTML = `
+        <div class="card">
+          <strong>Copy this token now. It will not be shown again.</strong>
+          <div class="row" style="margin-top:8px;gap:8px">
+            <input id="api-token-secret" type="password" value="${esc(result.token)}" readonly />
+            <button class="btn btn-sm" id="api-token-reveal">Show</button>
+            <button class="btn btn-sm btn-primary" id="api-token-copy">Copy</button>
+          </div>
+        </div>
+      `;
+      $('#api-token-reveal').addEventListener('click', () => {
+        const input = $('#api-token-secret');
+        input.type = input.type === 'password' ? 'text' : 'password';
+      });
+      $('#api-token-copy').addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(result.token);
+          toast('Token copied', 'success');
+        } catch { toast('Clipboard access was unavailable. Reveal and copy the token manually.', 'error'); }
+      });
+      toast('Scoped API token created', 'success');
+      await renderApiTokensListOnly();
+    } catch (err) { toast(err.message, 'error'); }
+  });
+
+  $('.api-token-revoke').forEach((button) => button.addEventListener('click', async () => {
+    if (!confirm('Revoke this token immediately? Integrations using it will stop authenticating.')) return;
+    try {
+      await api('/api/admin/api-tokens/' + button.dataset.id + '/revoke', { method: 'POST', body: {} });
+      toast('API token revoked', 'success');
+      await renderApiTokens();
+    } catch (err) { toast(err.message, 'error'); }
+  }));
+}
+
+async function renderApiTokensListOnly() {
+  const current = await api('/api/admin/api-tokens');
+  const groups = await api('/api/groups');
+  const body = $('tbody');
+  // Keep the one-time secret visible while refreshing only the table rows.
+  if (!body) return;
+  body.innerHTML = current.tokens.map((token) => `
+    <tr>
+      <td><strong>${esc(token.name)}</strong><div class="muted small">rbx_••••••${esc(token.token_hint)} · #${token.id}</div></td>
+      <td class="small">${token.groupIds.map((id) => esc(groups.find((group) => group.id === id)?.name ?? id)).join(', ')}</td>
+      <td class="small">${esc(token.scopes.join(', '))}</td>
+      <td class="small">${token.expires_at ? esc(fmtDateTime(token.expires_at)) : 'Never'}</td>
+      <td class="small">${token.last_used_at ? esc(timeAgo(token.last_used_at)) : 'Never'}</td>
+      <td><span class="chip ${token.revoked_at ? 'bad' : 'good'}">${token.revoked_at ? 'Revoked' : 'Active'}</span></td>
+      <td>${token.revoked_at ? '' : '<button class="btn btn-sm btn-danger api-token-revoke" data-id="' + token.id + '">Revoke</button>'}</td>
+    </tr>`).join('');
+  $('.api-token-revoke').forEach((button) => button.addEventListener('click', async () => {
+    if (!confirm('Revoke this token immediately? Integrations using it will stop authenticating.')) return;
+    try {
+      await api('/api/admin/api-tokens/' + button.dataset.id + '/revoke', { method: 'POST', body: {} });
+      toast('API token revoked', 'success');
+      await renderApiTokens();
+    } catch (err) { toast(err.message, 'error'); }
+  }));
+}
+
+// ---------------------------------------------------------------------------
+// Database backups
+// ---------------------------------------------------------------------------
+async function renderBackups() {
+  const view = $('#view');
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading backups…</div>';
+  const data = await api('/api/backups');
+  const formatBytes = (value) => value < 1024 ? value + ' B'
+    : value < 1024 * 1024 ? (value / 1024).toFixed(1) + ' KB'
+    : (value / (1024 * 1024)).toFixed(1) + ' MB';
+  view.innerHTML = `
+    <div class="card">
+      <div class="row-between" style="gap:12px;flex-wrap:wrap">
+        <div><h3>Database backups</h3><p class="muted small">Creates a consistent SQLite snapshot and verifies it with a quick integrity check.</p><p class="muted small">Scheduled: ${data.schedule?.enabled ? `Every ${data.schedule.intervalHours} hour(s), keeping ${data.schedule.retention} backups.` : "Disabled"}</p></div>
+        <button class="btn btn-primary" id="backup-create">Create backup now</button>
+      </div>
+      <div class="grid grid-2" style="margin-top:14px">
+        <div class="field"><label>Retention</label><select id="backup-retention"><option value="5">Keep latest 5</option><option value="10" selected>Keep latest 10</option><option value="25">Keep latest 25</option><option value="50">Keep latest 50</option></select></div>
+        <div class="field"><label>Backup location</label><input value="data/backups/" readonly /></div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h3>Saved backups</h3>
+      <div class="table-wrap" style="margin-top:12px">
+        <table><thead><tr><th>Backup</th><th>Created</th><th>Size</th></tr></thead>
+        <tbody>${data.backups.length ? data.backups.map((backup) => `
+          <tr><td><strong>${esc(backup.name)}</strong></td><td class="small">${esc(fmtDateTime(backup.createdAt))}</td><td>${formatBytes(backup.sizeBytes)}</td></tr>
+        `).join('') : '<tr><td colspan="3"><div class="empty">No backups have been created yet.</div></td></tr>'}</tbody></table>
+      </div>
+    </div>
+    <div class="warn-box" style="margin-top:14px">Backups contain group settings, audit history, and any saved credentials. When credential encryption is not configured, those credentials remain plaintext in the backup. Store backups and the encryption key securely. Restore is not available from this screen.</div>
+  `;
+  $('#backup-create').addEventListener('click', async () => {
+    if (!confirm('Create a verified backup of the current database?')) return;
+    const button = $('#backup-create');
+    button.disabled = true;
+    button.textContent = 'Creating…';
+    try {
+      const result = await api('/api/backups', { method: 'POST', body: { retention: Number($('#backup-retention').value) } });
+      toast('Backup created and verified', 'success');
+      await renderBackups();
+    } catch (err) {
+      toast(err.message, 'error', 6000);
+      button.disabled = false;
+      button.textContent = 'Create backup now';
+    }
+  });
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------
+async function renderDiagnostics() {
+  const view = $('#view');
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Running diagnostics…</div>';
+  const data = await api('/api/diagnostics');
+  const formatBytes = (value) => {
+    if (value === null || value === undefined) return 'Unavailable';
+    if (value < 1024) return value + ' B';
+    if (value < 1024 * 1024) return (value / 1024).toFixed(1) + ' KB';
+    return (value / (1024 * 1024)).toFixed(1) + ' MB';
+  };
+  const statusLabel = (value) => ({
+    healthy: 'Healthy', error: 'Error', stale: 'Stale', waiting: 'Waiting', disabled: 'Disabled',
+  }[value] ?? value);
+  const chipClass = (value) => ({
+    healthy: 'good', error: 'bad', stale: 'warning', waiting: 'warning',
+    ok: 'good', warning: 'warning',
+  }[value] ?? '');
+  view.innerHTML = `
+    <div class="grid grid-4">
+      ${statCard('Monitor', data.monitor.running ? 'Running' : 'Stopped', data.monitor.lastRun ? 'Last cycle ' + timeAgo(data.monitor.lastRun) : 'No completed cycle', data.monitor.running ? '' : 'bad')}
+      ${statCard('Database', data.database.integrity.toUpperCase(), formatBytes(data.database.fileSizeBytes), chipClass(data.database.integrity) === 'bad' ? 'bad' : '')}
+      ${statCard('Groups', data.database.groupCount, 'configured groups')}
+      ${statCard('Open approvals', data.database.pendingApprovalCount, 'awaiting review')}
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="row-between"><h3>Group connections</h3><span class="muted small">Checked ${esc(fmtDateTime(data.generatedAt))}</span></div>
+      <div class="table-wrap" style="margin-top:12px">
+        <table><thead><tr><th>Group</th><th>Status</th><th>Protection</th><th>Last poll</th><th>Credentials</th><th>Details</th></tr></thead>
+        <tbody>
+          ${data.groups.length ? data.groups.map((group) => `
+            <tr>
+              <td><strong>${esc(group.name ?? 'Group ' + group.id)}</strong><div class="muted small">ID ${esc(group.id)}</div></td>
+              <td><span class="chip ${chipClass(group.status)}">${statusLabel(group.status)}</span></td>
+              <td>${esc(group.protectionMode)}</td>
+              <td class="small">${group.lastPolledAt ? esc(timeAgo(group.lastPolledAt)) : 'Never'}</td>
+              <td class="small">${group.hasApiKey ? 'Open Cloud' : ''}${group.hasApiKey && group.hasCookie ? ' + ' : ''}${group.hasCookie ? 'Cookie' : ''}${!group.hasApiKey && !group.hasCookie ? 'None' : ''}</td>
+              <td class="small muted">${esc(group.lastError ?? (group.ageSeconds === null ? 'Awaiting first poll' : 'No recent error'))}</td>
+            </tr>`).join('') : '<tr><td colspan="6"><div class="empty">No groups configured yet.</div></td></tr>'}
+        </tbody></table>
+      </div>
+    </div>
+
+    <div class="grid grid-2" style="margin-top:16px">
+      <div class="card">
+        <h3>Database health</h3>
+        <p style="margin-top:8px"><span class="chip ${chipClass(data.database.integrity)}">${esc(data.database.integrity)}</span></p>
+        <div class="small muted" style="margin-top:8px">Quick check result: ${esc((data.database.integrityDetails ?? []).map((row) => Object.values(row).join(' ')).join('; '))}</div>
+        <div class="small muted" style="margin-top:8px">${esc(data.database.actionCount)} audit actions · ${esc(data.database.incidentCount)} incidents · ${esc(data.database.snapshotCount)} snapshots</div>
+      </div>
+      <div class="card">
+        <h3>Credential protection</h3>
+        <p style="margin-top:8px"><span class="chip ${data.credentialEncryption.configured ? 'good' : 'warning'}">${data.credentialEncryption.configured ? 'Encryption enabled' : 'Encryption key not configured'}</span></p>
+        <p class="small muted" style="margin-top:8px">${esc(data.credentialEncryption.algorithm)} for saved Roblox credentials. Keep the encryption key outside the repository and with secure backups.</p>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="row-between"><h3>Monitor counters</h3><button class="btn btn-sm" id="diagnostics-refresh">Refresh</button></div>
+      <div class="grid grid-3" style="margin-top:12px">
+        ${statCard('Polling interval', data.monitor.intervalSeconds + 's', 'configured interval')}
+        ${statCard('Actions seen', data.monitor.actionsSinceStart, 'since process start')}
+        ${statCard('Alerts raised', data.monitor.alertsSinceStart, 'since process start')}
+      </div>
+    </div>
+  `;
+  $('#diagnostics-refresh').addEventListener('click', () => renderDiagnostics());
+}
+
+// ---------------------------------------------------------------------------
+// Access control
+// ---------------------------------------------------------------------------
+async function renderAccessControl() {
+  const view = $('#view');
+  if (state.user?.role !== 'owner') {
+    view.innerHTML = '<div class="danger-box">Only the Owner account can manage dashboard access.</div>';
+    return;
+  }
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading access records…</div>';
+  const [data, history] = await Promise.all([
+    api('/api/admin/users'),
+    api('/api/admin/access-log?limit=40'),
+  ]);
+  const roleLabel = (role) => ({ owner: 'Owner', administrator: 'Administrator', moderator: 'Moderator', auditor: 'Auditor' }[role] ?? role);
+  view.innerHTML = `
+    <div class="stack" style="max-width:1040px">
+      <div class="card">
+        <div class="row-between">
+          <div><h3>Dashboard accounts</h3><p class="muted small">Create separate logins and assign each person only the access they need.</p></div>
+          <span class="chip good">Signed in as Owner</span>
+        </div>
+        <form id="account-create" style="margin-top:14px">
+          <div class="grid grid-3">
+            <div class="field"><label>Username</label><input name="username" required minlength="3" maxlength="32" pattern="[A-Za-z0-9_.-]+" placeholder="staff.username" /></div>
+            <div class="field"><label>Temporary password</label><input name="password" type="password" required minlength="12" autocomplete="new-password" placeholder="At least 12 characters" /></div>
+            <div class="field"><label>Role</label><select name="role"><option value="administrator">Administrator</option><option value="moderator">Moderator</option><option value="auditor" selected>Auditor</option></select></div>
+          </div>
+          <div class="row" style="margin-top:12px"><button class="btn btn-primary" type="submit">Create account</button><span class="muted small">Share temporary credentials securely. Users can change their password after signing in.</span></div>
+        </form>
+      </div>
+
+      <div class="card">
+        <h3>Authorized users</h3>
+        <div class="table-wrap" style="margin-top:12px">
+          <table>
+            <thead><tr><th>Account</th><th>Role</th><th>Status</th><th>Last login</th><th>Actions</th></tr></thead>
+            <tbody>
+              ${data.users.map((user) => `
+                <tr>
+                  <td><strong>${esc(user.username)}</strong><div class="muted small">Created ${esc(fmtDateTime(user.created_at))}</div></td>
+                  <td>${user.role === 'owner' ? '<span class="chip good">Owner</span>' : `
+                    <select class="account-role" data-id="${user.id}">
+                      <option value="administrator" ${user.role === 'administrator' ? 'selected' : ''}>Administrator</option>
+                      <option value="moderator" ${user.role === 'moderator' ? 'selected' : ''}>Moderator</option>
+                      <option value="auditor" ${user.role === 'auditor' ? 'selected' : ''}>Auditor</option>
+                    </select>`}
+                  </td>
+                  <td><span class="chip ${user.active ? 'good' : 'bad'}">${user.active ? 'Active' : 'Disabled'}</span></td>
+                  <td class="small muted">${user.last_login_at ? esc(fmtDateTime(user.last_login_at)) : 'Never'}</td>
+                  <td>${user.role === 'owner' ? '<span class="muted small">Primary account</span>' : `
+                    <div class="row">
+                      <button class="btn btn-sm account-toggle" data-id="${user.id}" data-active="${user.active}">${user.active ? 'Disable' : 'Enable'}</button>
+                      <button class="btn btn-sm account-reset" data-id="${user.id}" data-name="${esc(user.username)}">Reset password</button>
+                    </div>`}
+                  </td>
+                </tr>`).join('')}
+            </tbody>
+          </table>
+        </div>
+        <p class="muted small" style="margin-top:10px">Disabling an account blocks its next request immediately. Role changes are enforced by the server on every request.</p>
+      </div>
+
+      <div class="card">
+        <h3>Administrative access history</h3>
+        <p class="muted small">Account sign-ins and access-control changes.</p>
+        <div class="stack" style="margin-top:12px;gap:8px">
+          ${history.events.length ? history.events.map((event) => `
+            <div class="row-between" style="border-bottom:1px solid var(--line);padding:8px 0">
+              <div><strong>${esc(event.action)}</strong><div class="muted small">${esc(event.actor_username ?? 'System')} ${event.target_username ? '→ ' + esc(event.target_username) : ''} ${event.detail ? '· ' + esc(event.detail) : ''}</div></div>
+              <span class="muted small">${timeAgo(event.created_at)}</span>
+            </div>`).join('') : '<div class="empty">No access events recorded yet.</div>'}
+        </div>
+      </div>
+    </div>
+  `;
+
+  $('#account-create').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const form = event.currentTarget;
+    const payload = Object.fromEntries(new FormData(form).entries());
+    try {
+      await api('/api/admin/users', { method: 'POST', body: payload });
+      toast('Dashboard account created', 'success');
+      await renderAccessControl();
+    } catch (err) { toast(err.message, 'error'); }
+  });
+
+  $('.account-role').forEach((select) => select.addEventListener('change', async () => {
+    try {
+      await api('/api/admin/users/' + select.dataset.id, { method: 'PATCH', body: { role: select.value } });
+      toast('Account role updated', 'success');
+      await renderAccessControl();
+    } catch (err) { toast(err.message, 'error'); }
+  }));
+
+  $('.account-toggle').forEach((button) => button.addEventListener('click', async () => {
+    const active = button.dataset.active !== 'true';
+    const action = active ? 'enable' : 'disable';
+    if (!confirm(`Are you sure you want to ${action} this account?`)) return;
+    try {
+      await api('/api/admin/users/' + button.dataset.id, { method: 'PATCH', body: { active } });
+      toast(active ? 'Account enabled' : 'Account disabled', 'success');
+      await renderAccessControl();
+    } catch (err) { toast(err.message, 'error'); }
+  }));
+
+  $('.account-reset').forEach((button) => button.addEventListener('click', async () => {
+    const password = prompt('Enter a new temporary password for ' + button.dataset.name + ' (at least 12 characters):');
+    if (password === null) return;
+    try {
+      await api('/api/admin/users/' + button.dataset.id, { method: 'PATCH', body: { password } });
+      toast('Temporary password set', 'success');
+      await renderAccessControl();
+    } catch (err) { toast(err.message, 'error'); }
+  }));
 }
 
 function needGroup() {

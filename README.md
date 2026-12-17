@@ -32,9 +32,18 @@ run yourself.
 | **Audit log viewer** | Every action Roblox records, searchable and filterable, with one-click revert. CSV export. |
 | **Revert engine** | Restores the previous role from an audited `ChangeRank`. Restores kicked members via the recovery queue (Roblox has no un-kick API — see below). |
 | **Panic button** | Reverts *everything* in the last N minutes that wasn't done by a trusted actor. |
-| **Re-ranking** | Single or bulk rank up to 100 users at once, by username or user id. Kick from the member list. |
+| **Re-ranking** | Single-member ranking is immediate. Bulk set-rank requests go through a second-administrator approval; bulk kicks use the same queue. |
 | **Protection policy** | Per-group thresholds, trusted actors, watch list, dry-run mode, auto-revert on/off. |
 | **Recovery queue** | Members removed during a raid are tracked so you can put them back. |
+| **Member profiles** | Look up a member’s current Open Cloud roles, using numeric user IDs and clearly marking when Roblox omits the full roles list. |
+| **Group snapshots** | Captures member-sync history, labels incomplete syncs, and compares added, removed, and changed visible role assignments. |
+| **Diagnostics** | Reports monitor health, per-group connection status, database integrity, cache counts, and credential-encryption configuration. |
+| **Database backups** | Creates consistent SQLite snapshots, verifies integrity, and applies configurable local retention. |
+| **Scoped API tokens** | Create revocable integration credentials limited to selected groups and read/write scopes, with optional expiration. |
+| **Multi-user access control** | Separate Owner, Administrator, Moderator, and Auditor accounts with server-enforced permissions and an access history. |
+| **Incident Center** | Correlates repeated detections into persistent incidents with timelines, responder notes, and resolution states. |
+| **Staff activity** | Audit-backed summaries of staff actions, rank changes, removals, flagged events, and reverts. |
+| **Two-person approvals** | Bulk additive role changes, bulk set-rank, and bulk kicks require a different administrator to review and execute the request. |
 | **Bot API** | Bearer-token REST API so a Discord bot or script can rank people. |
 | **Zero dependencies** | Pure Node.js 22+ (built-in `node:sqlite`, `fetch`, `node:test`). No `npm install` needed. |
 
@@ -190,6 +199,37 @@ The dashboard's **Ranking → Add or remove a role** offers the same previewed
 operations without replacing other roles. Preview does not write; execution is a
 real write regardless of the group's dry-run policy. Test on one user first.
 
+## Dashboard access control
+
+The first-run administrator is migrated to the **Owner** account. From **Access control**, the Owner can create Administrator, Moderator, and Auditor accounts, change roles, disable accounts, reset temporary passwords, and review administrative access history.
+
+Permissions are checked by the server on every request. Hiding a dashboard control is not treated as authorization. The Owner account cannot be disabled or demoted from the account-management page. New staff accounts require a temporary password of at least 12 characters.
+
+| Role | Access |
+| --- | --- |
+| Owner | Full access, including account administration |
+| Administrator | Group configuration, protection, ranking, incidents, recovery, and settings |
+| Moderator | Dashboard and audit review, alerts, incident viewing, and recovery permissions explicitly granted by route policy |
+| Auditor | Read-only dashboard, audit, and incident review |
+
+Every account should use its own login. Do not share the Owner credentials.
+
+## Incident Center and staff activity
+
+Security findings are correlated into persistent incidents. Repeated findings for the same actor or target update the active incident instead of creating an unrelated entry each time. The Incident Center records severity, status, actor/target IDs, first and last seen times, detection events, responder notes, and resolution summaries.
+
+Available incident statuses are Open, Investigating, Contained, Resolved, and False Positive. Incident notes and status changes are attributed to the dashboard account that made them.
+
+## Two-person approvals
+
+Bulk additive role changes, bulk set-rank, and bulk kicks must be submitted to the **Approvals** queue. The requester cannot approve their own request. A different Administrator or Owner reviews the operation, and the system rebuilds the role preview and rechecks the target list, membership, credentials, role details, and watchlist before executing. Requests expire after 24 hours. Set-rank can replace a member’s other roles, so the approval preview displays a warning. Use additive role operations whenever you need to preserve multi-role memberships.
+
+**Staff activity** summarizes actions already present in the Roblox audit cache. It reports rank changes, removals, flagged actions, reverts, and last activity. High activity is a review signal, not proof of misconduct.
+
+## Platform expansion plan
+
+The remaining staged plan, including additive snapshot restoration, richer multi-role member profiles, scheduled backups and restoration, and a Discord companion, is maintained in [docs/PLATFORM_EXPANSION.md](docs/PLATFORM_EXPANSION.md). Features not shown in the current dashboard should be treated as planned, not available.
+
 ## Configuration
 
 All settings are environment variables (or `.env`):
@@ -201,9 +241,12 @@ All settings are environment variables (or `.env`):
 | `ADMIN_USER` | `admin` | Dashboard username |
 | `ADMIN_PASSWORD` | generated | Dashboard password (env value always wins) |
 | `SESSION_SECRET` | derived | Cookie signing secret |
+| `CREDENTIAL_ENCRYPTION_KEY` | unset | Optional 32-byte base64 or 64-character hex key for AES-256-GCM credential encryption |
 | `DATA_DIR` | `./data` | Where the SQLite database lives |
 | `DEMO` | – | `1` disables outbound webhooks |
 | `POLL_INTERVAL_SECONDS` | `20` | Audit-log poll interval |
+| `BACKUP_INTERVAL_HOURS` | `24` | Scheduled SQLite backup interval; `0` disables scheduled backups | 
+| `BACKUP_RETENTION` | `10` | Number of recent backups to retain (1–100) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `LOG_JSON` | – | `1` for structured logs |
 | `COOKIE_SECURE` | – | `1` when serving over HTTPS |
@@ -223,8 +266,7 @@ For a simple backup, **stop the bot first**, then copy the whole `data` folder
 (or back up the Docker volume) to a secure location. Also keep a separate,
 secure copy of your `.env` if you customized it. Restore to the same data
 location before restarting. If you set `DB_FILE` or `DATA_DIR`, back up that
-custom location instead. The database and `.env` can contain sensitive
-credentials in plaintext: protect backups and never upload or share them.
+custom location instead. The database contains sensitive operational data. With `CREDENTIAL_ENCRYPTION_KEY` configured, saved Roblox API keys and cookies are encrypted at rest; without it, legacy credentials remain plaintext. Protect the database, `.env`, and encryption key. Never upload or share them.
 Searches and previews that are still in progress are not persisted as executable
 operations; repeat the search and review before making any changes. A dashboard
 polling interval is saved; `POLL_INTERVAL_SECONDS` supplies the initial default.
@@ -233,10 +275,14 @@ over dashboard password changes when the bot restarts.
 
 ## Security notes
 
-- Single-admin authentication with scrypt password hashing and HttpOnly, SameSite=Lax session
-  cookies. Login is rate-limited per IP.
+- Multi-user dashboard authentication with Owner, Administrator, Moderator, and Auditor roles. Passwords use scrypt hashing; sessions use HttpOnly, SameSite=Lax cookies and login is rate-limited per IP.
+- Access-control changes and successful dashboard sign-ins are recorded in a separate administrative history. Disabled accounts are rejected on their next request.
 - State-changing requests are rejected when the `Origin` header doesn't match the host.
 - Credentials (API key, cookie) are never returned to the browser — the API masks them.
+- The shared bot API token is visible and rotatable only by the Owner account. Administrators can use group settings without seeing that token.
+- Scoped API tokens are hashed at rest, limited to an explicit group allowlist and `read`/`write` scopes, and can be expired or revoked. The legacy shared token remains supported for compatibility.
+- The Diagnostics page exposes database integrity and connection metadata, but never returns Roblox credential values.
+- Set `CREDENTIAL_ENCRYPTION_KEY` to encrypt saved Roblox API keys and session cookies at rest with AES-256-GCM. On startup, existing plaintext credentials are migrated automatically. Keep the key outside the repository and with secure backups; without it, legacy credentials remain plaintext.
 - The dashboard has no third-party scripts, CDNs, or fonts. It is fully self-contained.
 - Run behind HTTPS (a reverse proxy) if exposed to the internet, and set `COOKIE_SECURE=1`.
 

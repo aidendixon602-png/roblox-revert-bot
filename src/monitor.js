@@ -162,7 +162,7 @@ export class Monitor {
 
   async handleFinding({ group, finding, entry, rolesById }) {
     const policy = group.policy;
-    this.store.addAlert({
+    const alertId = this.store.addAlert({
       groupId: group.id,
       severity: finding.severity,
       kind: finding.code,
@@ -176,8 +176,25 @@ export class Monitor {
       this.store.setActionFlags(entry.id, { flagged: 1, flagReason: finding.code });
     }
 
+    const actorId = entry?.actorId ?? null;
+    const targetId = entry?.targetId ?? null;
+    const byActor = ['mass-rank', 'mass-kick', 'compromised-chain'].includes(finding.code);
+    const targetScoped = ['rank-above-ceiling', 'rank-jump', 'protected-target'].includes(finding.code);
+    const identity = byActor ? actorId : targetScoped ? targetId : null;
+    const incidentKey = identity === null || identity === undefined ? finding.code : finding.code + ':' + identity;
+    const incident = this.store.upsertIncident({
+      groupId: group.id,
+      incidentKey,
+      severity: finding.severity,
+      title: finding.title,
+      detail: finding.detail,
+      alertId,
+      actionId: entry?.id ?? null,
+      actorId,
+      targetId,
+    });
     const alertRow = this.store.listAlerts({ groupId: group.id, limit: 1 })[0];
-    await maybeNotify({ group, alert: { ...alertRow, severity: finding.severity, title: finding.title, detail: finding.detail }, logger });
+    await maybeNotify({ group, alert: { ...alertRow, severity: finding.severity, title: finding.title, detail: finding.detail }, incidentId: incident.id, logger });
 
     if (policy.mode !== 'revert') return;
 

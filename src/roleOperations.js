@@ -61,11 +61,14 @@ export class RoleOperations {
     return { previewId, operation, role: { id: role.id, name: role.name, rank: role.rank }, entries: rows, expiresAt: new Date(expires).toISOString() };
   }
 
-  async execute(group, owner, body) {
+  async execute(group, owner, body, { approved = false } = {}) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'A JSON object is required');
     this.prune();
     const plan = this.plans.get(body.previewId);
     if (!plan || plan.owner !== owner || plan.groupId !== group.id || body.confirmation !== 'APPLY') throw new HttpError(400, 'Preview expired, invalid, or confirmation missing');
+    if (plan.entries.length > 1 && !approved) {
+      throw new HttpError(403, 'Bulk role changes require a second administrator approval. Submit the operation to the approval queue.');
+    }
     this.plans.delete(body.previewId); // consume before any asynchronous work
     if (!group.apiKey || credentialFingerprint(group.apiKey) !== plan.keyHash) throw new HttpError(409, 'Credentials changed; create a new preview');
     const api = new GroupApi(group);

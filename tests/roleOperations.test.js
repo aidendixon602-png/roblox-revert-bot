@@ -172,3 +172,139 @@ test('bot rank respects protected users and rotating token invalidates the old t
   assert.equal((await execute(botRoot, botPlan.previewId, { auth: null, bearer: newToken })).status, 400);
   assert.equal(mock.state.roleWriteAttempts, 0);
 });
+
+
+test('bulk role changes require a different administrator approval', async () => {
+  const requestRes = await request('/api/groups/555/approvals', {
+    body: { operation: 'add', roleId: 3, users: [1, 2] },
+  });
+  assert.equal(requestRes.status, 201);
+  const requestData = await requestRes.json();
+  const approvalId = requestData.approval.id;
+  assert.equal(requestData.approval.status, 'pending');
+  assert.deepEqual(requestData.approval.payload.users, [1, 2]);
+
+  const selfApproval = await request('/api/approvals/' + approvalId + '/approve', { body: {} });
+  assert.equal(selfApproval.status, 403);
+  assert.equal(mock.state.assignCalls.length, 0);
+
+  const account = await request('/api/admin/users', {
+    body: { username: 'second.admin', password: 'secondary-password-123', role: 'administrator' },
+  });
+  assert.equal(account.status, 201);
+
+  const login = await fetch(`${origin}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'second.admin', password: 'secondary-password-123' }),
+  });
+  assert.equal(login.status, 200);
+  const secondCookie = login.headers.get('set-cookie').split(';')[0];
+
+  const settings = await request('/api/settings', { auth: secondCookie });
+  assert.equal(settings.status, 200);
+  const settingsData = await settings.json();
+  assert.equal(settingsData.apiToken, null);
+  const rotateToken = await request('/api/settings/token/rotate', { auth: secondCookie, body: {} });
+  assert.equal(rotateToken.status, 403);
+
+  const approved = await request('/api/approvals/' + approvalId + '/approve', {
+    auth: secondCookie,
+    body: { note: 'Reviewed target list.' },
+  });
+  assert.equal(approved.status, 200);
+  const result = await approved.json();
+  assert.equal(result.approval.status, 'completed');
+  assert.equal(result.result.results.filter((entry) => entry.status === 'success').length, 2);
+  assert.equal(mock.state.assignCalls.length, 2);
+
+  ctx.store.upsertGroup({ id: 555, policy: { requireApprovalForBulkRoles: false } });
+  const directPlan = await (await preview(root, { users: [1, 2], roleId: 3, operation: 'add' })).json();
+  const directBulk = await execute(root, directPlan.previewId);
+  assert.equal(directBulk.status, 403);
+});
+
+
+test('bulk set-rank requires a second administrator approval', async () => {
+  if (!ctx.store.getAccountForLogin('second.admin')) {
+    const created = await request('/api/admin/users', { body: { username: 'second.admin', password: 'secondary-password-123', role: 'administrator' } });
+    assert.equal(created.status, 201);
+  }
+  mock.state.rankCalls = [];
+  const submitted = await request('/api/groups/555/approvals', {
+    body: { operation: 'rank', roleId: 3, users: [1, 2] },
+  });
+  assert.equal(submitted.status, 201);
+  const approvalId = (await submitted.json()).approval.id;
+
+  const selfApproval = await request('/api/approvals/' + approvalId + '/approve', { body: {} });
+  assert.equal(selfApproval.status, 403);
+  assert.equal(mock.state.rankCalls.length, 0);
+
+  const login = await fetch(`${origin}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'second.admin', password: 'secondary-password-123' }),
+  });
+  assert.equal(login.status, 200);
+  const secondCookie = login.headers.get('set-cookie').split(';')[0];
+
+  const approved = await request('/api/approvals/' + approvalId + '/approve', {
+    auth: secondCookie,
+    body: { note: 'Reviewed legacy set-rank replacement behavior.' },
+  });
+  assert.equal(approved.status, 200);
+  const result = await approved.json();
+  assert.equal(result.approval.status, 'completed');
+  assert.equal(result.result.results.filter((entry) => entry.status === 'success').length, 2);
+  assert.equal(mock.state.rankCalls.length, 2);
+});
+
+test('bulk kicks require a second administrator approval', async () => {
+  if (!ctx.store.getAccountForLogin('second.admin')) {
+    const created = await request('/api/admin/users', { body: { username: 'second.admin', password: 'secondary-password-123', role: 'administrator' } });
+    assert.equal(created.status, 201);
+  }
+  const requestRes = await request('/api/groups/555/approvals', {
+    body: { operation: 'kick', users: [1, 2] },
+  });
+  assert.equal(requestRes.status, 201);
+  const approvalId = (await requestRes.json()).approval.id;
+
+  const selfApproval = await request('/api/approvals/' + approvalId + '/approve', { body: {} });
+  assert.equal(selfApproval.status, 403);
+  assert.equal(mock.state.kickCalls.length, 0);
+
+  const login = await fetch(`${origin}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'second.admin', password: 'secondary-password-123' }),
+  });
+  assert.equal(login.status, 200);
+  const secondCookie = login.headers.get('set-cookie').split(';')[0];
+
+  const approved = await request('/api/approvals/' + approvalId + '/approve', {
+    auth: secondCookie,
+    body: { note: 'Kick request reviewed.' },
+  });
+  assert.equal(approved.status, 200);
+  const result = await approved.json();
+  assert.equal(result.approval.status, 'completed');
+  assert.deepEqual(mock.state.kickCalls.map((entry) => entry.userId).sort(), [1, 2]);
+});
+
+
+test('an approval request can only be claimed once', () => {
+  const approval = ctx.store.createApproval({
+    groupId: 555,
+    operation: 'add',
+    payload: { operation: 'add', roleId: 3, users: [1, 2] },
+    requesterId: 1001,
+    requesterUsername: 'requester',
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  });
+  assert.equal(ctx.store.claimApproval(approval.id, { approverId: 1002, approverUsername: 'approver-one' }), true);
+  assert.equal(ctx.store.claimApproval(approval.id, { approverId: 1003, approverUsername: 'approver-two' }), false);
+  assert.equal(ctx.store.getApproval(approval.id).status, 'processing');
+  assert.equal(ctx.store.getApproval(approval.id).approver_username, 'approver-one');
+});

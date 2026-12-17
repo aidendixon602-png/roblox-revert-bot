@@ -63,6 +63,11 @@ test('sync pulls roles and members into the cache', async () => {
   const data = await res.json();
   assert.ok(data.roles >= 5);
   assert.ok(data.members >= 1);
+  assert.ok(data.snapshotId);
+  assert.equal(typeof data.snapshotComplete, 'boolean');
+
+  const snapshots = await (await api('/api/groups/555/snapshots')).json();
+  assert.ok(snapshots.snapshots.some((snapshot) => snapshot.id === data.snapshotId));
 
   const members = await (await api('/api/groups/555/members')).json();
   assert.ok(members.total >= 1);
@@ -118,16 +123,14 @@ test('rank changes a single member through the mock API', async () => {
   assert.deepEqual(mockRoblox.state.rankCalls.at(-1), { userId: 1, roleId: 3 });
 });
 
-test('bulk rank handles mixed success and failure', async () => {
+test('bulk set-rank cannot bypass the approval queue', async () => {
   const res = await api('/api/groups/555/rank', {
     method: 'POST',
     body: { users: [{ userId: 2 }, 'not a valid username!!'], rank: 5 },
   });
-  assert.equal(res.status, 200);
+  assert.equal(res.status, 403);
   const data = await res.json();
-  assert.equal(data.results.filter((r) => r.ok).length, 1);
-  assert.equal(data.results.filter((r) => !r.ok).length, 1);
-  assert.match(data.results.find((r) => !r.ok).error, /Invalid user entry/);
+  assert.match(data.error, /second administrator approval/i);
 });
 
 test('rank rejects an unknown role', async () => {
@@ -221,4 +224,140 @@ test('unknown group id returns 404', async () => {
 test('reverting a non-existent action returns 404', async () => {
   const res = await api('/api/groups/555/audit/99999/revert', { method: 'POST', body: {} });
   assert.equal(res.status, 404);
+});
+
+
+test('incident center persists detections, notes and status changes', async () => {
+  const incident = ctx.store.upsertIncident({
+    groupId: 555,
+    incidentKey: 'test-incident:9001',
+    severity: 'warning',
+    title: 'Test suspicious activity',
+    detail: 'A mock audit event was flagged.',
+    actorId: 9001,
+    targetId: 9002,
+  });
+  assert.ok(incident.id);
+  const repeated = ctx.store.upsertIncident({
+    groupId: 555,
+    incidentKey: 'test-incident:9001',
+    severity: 'critical',
+    title: 'Test suspicious activity escalated',
+    detail: 'A second event was correlated.',
+    actorId: 9001,
+    targetId: 9002,
+  });
+  assert.equal(repeated.id, incident.id);
+  assert.equal(repeated.severity, 'critical');
+
+  const list = await api('/api/incidents?groupId=555');
+  assert.equal(list.status, 200);
+  const listed = (await list.json()).incidents.find((row) => row.id === incident.id);
+  assert.ok(listed);
+
+  const note = await api('/api/incidents/' + incident.id + '/notes', {
+    method: 'POST',
+    body: { note: 'Reviewed the audit evidence.' },
+  });
+  assert.equal(note.status, 201);
+
+  const update = await api('/api/incidents/' + incident.id, {
+    method: 'PATCH',
+    body: { status: 'investigating', resolution: 'Investigation opened.' },
+  });
+  assert.equal(update.status, 200);
+
+  const detail = await (await api('/api/incidents/' + incident.id)).json();
+  assert.equal(detail.incident.status, 'investigating');
+  assert.equal(detail.incident.resolution, 'Investigation opened.');
+  assert.ok(detail.events.some((event) => event.event_type === 'note'));
+  assert.ok(detail.events.some((event) => event.event_type === 'status_changed'));
+});
+
+test('staff activity endpoint reports counts from recorded audit entries', async () => {
+  ctx.store.insertAction(555, {
+    actionType: 'ChangeRank',
+    actorId: 777,
+    actorName: 'MockStaff',
+    targetId: 888,
+    targetName: 'MockTarget',
+    createdAt: new Date().toISOString(),
+  });
+  const res = await api('/api/groups/555/staff-activity?days=30');
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  const row = data.staff.find((actor) => actor.actor_id === 777);
+  assert.ok(row);
+  assert.ok(row.rank_changes >= 1);
+});
+
+
+test('group snapshots compare added, removed, and visible-role changes', async () => {
+  const before = ctx.store.createGroupSnapshot({
+    groupId: 555,
+    complete: true,
+    roles: [{ id: 2, name: 'Member', rank: 10 }, { id: 3, name: 'Officer', rank: 20 }, { id: 4, name: 'Admin', rank: 30 }],
+    members: [
+      { userId: 101, username: 'Retained', roleId: 2, roleName: 'Member', rank: 10 },
+      { userId: 102, username: 'Departed', roleId: 3, roleName: 'Officer', rank: 20 },
+    ],
+  });
+  const after = ctx.store.createGroupSnapshot({
+    groupId: 555,
+    complete: true,
+    roles: [{ id: 2, name: 'Member', rank: 10 }, { id: 3, name: 'Officer', rank: 20 }, { id: 4, name: 'Admin', rank: 30 }],
+    members: [
+      { userId: 101, username: 'Retained', roleId: 4, roleName: 'Admin', rank: 30 },
+      { userId: 103, username: 'NewMember', roleId: 2, roleName: 'Member', rank: 10 },
+    ],
+  });
+
+  const response = await api('/api/groups/555/snapshots/compare?from=' + before.id + '&to=' + after.id);
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.deepEqual(result.totals, { added: 1, removed: 1, changed: 1, unchanged: 0 });
+  assert.equal(result.added[0].userId, 103);
+  assert.equal(result.removed[0].userId, 102);
+  assert.equal(result.changed[0].userId, 101);
+  assert.equal(result.changed[0].after.roleName, 'Admin');
+});
+
+test('snapshot comparison detects role metadata changes even when role ID is unchanged', () => {
+  const before = ctx.store.createGroupSnapshot({
+    groupId: 555,
+    complete: true,
+    members: [{ userId: 201, username: 'RoleRename', roleId: 2, roleName: 'Member', rank: 10 }],
+  });
+  const after = ctx.store.createGroupSnapshot({
+    groupId: 555,
+    complete: true,
+    members: [{ userId: 201, username: 'RoleRename', roleId: 2, roleName: 'Senior Member', rank: 15 }],
+  });
+  const result = ctx.store.compareGroupSnapshots(555, before.id, after.id);
+  assert.equal(result.totals.changed, 1);
+  assert.equal(result.changed[0].before.roleName, 'Member');
+  assert.equal(result.changed[0].after.roleName, 'Senior Member');
+});
+
+
+test('member profile returns visible multi-role assignments and marks omitted roles', async () => {
+  const members = await (await api('/api/groups/555/members')).json();
+  const userId = members.members[0].userId;
+  const full = await api('/api/groups/555/members/' + userId + '/roles');
+  assert.equal(full.status, 200);
+  const fullData = await full.json();
+  assert.equal(fullData.userId, userId);
+  assert.equal(fullData.rolesListReturned, true);
+  assert.ok(Array.isArray(fullData.roles));
+
+  mockRoblox.state.omitMembershipRoles = true;
+  try {
+    const omitted = await api('/api/groups/555/members/' + userId + '/roles');
+    assert.equal(omitted.status, 200);
+    const omittedData = await omitted.json();
+    assert.equal(omittedData.rolesListReturned, false);
+    assert.ok(Array.isArray(omittedData.roles));
+  } finally {
+    mockRoblox.state.omitMembershipRoles = false;
+  }
 });

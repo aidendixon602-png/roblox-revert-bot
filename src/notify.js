@@ -2,7 +2,7 @@
 // owner configured, and never carry credentials.
 import { config } from './config.js';
 
-export async function maybeNotify({ group, alert, logger }) {
+export async function maybeNotify({ group, alert, incidentId = null, logger }) {
   if (!group.webhookUrl || !group.policy.notifyWebhook) return { skipped: true };
   if (config.demo) return { skipped: true, reason: 'demo mode' };
   const color = { critical: 0xe74c3c, warning: 0xf1c40f, info: 0x3498db }[alert.severity] ?? 0x95a5a6;
@@ -12,6 +12,7 @@ export async function maybeNotify({ group, alert, logger }) {
       {
         title: `[${String(alert.severity).toUpperCase()}] ${alert.title}`,
         description: alert.detail ?? undefined,
+        fields: incidentId ? [{ name: 'Incident', value: '#' + incidentId, inline: true }] : undefined,
         color,
         footer: { text: `Group ${group.id}${group.name ? ` · ${group.name}` : ''}` },
         timestamp: new Date().toISOString(),

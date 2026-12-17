@@ -30,7 +30,17 @@ test.before(async () => {
 test.after(async () => {
   app.monitor.stop(); app.joinGate.stop();
   await new Promise((resolve) => app.server.close(resolve));
-  app.store.close(); await mock.close(); fs.rmSync(tmp, { recursive: true, force: true });
+  app.store.close();
+  await mock.close();
+  for (let attempt = 0; attempt < 10; attempt += 1) {
+    try {
+      fs.rmSync(tmp, { recursive: true, force: true });
+      break;
+    } catch (err) {
+      if (!['ENOTEMPTY', 'EBUSY', 'EPERM'].includes(err.code) || attempt === 9) throw err;
+      await new Promise((resolve) => setTimeout(resolve, 25 * (attempt + 1)));
+    }
+  }
 });
 const call = (url, body, auth = cookie) => fetch(`${origin}${url}`, { method: 'POST', headers: { 'Content-Type': 'application/json', ...(auth ? { Cookie: auth } : {}) }, body: JSON.stringify(body) });
 const root = '/api/groups/555/incident';
