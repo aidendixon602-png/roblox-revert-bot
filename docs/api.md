@@ -156,3 +156,16 @@ This endpoint requires the Administrator or Owner role. It does not return API k
 - `POST /api/backups` creates a consistent SQLite backup, verifies it with `PRAGMA quick_check`, applies retention (1–100, default 10), and records the action in the access history.
 
 Both endpoints are Owner-only. Files are stored in a `backups/` folder beside the database and are written with restrictive local file permissions. Backups include the database's sensitive group credentials and operational history. They do not include the `.env` file or the credential-encryption key. Keep those separately. Restore and scheduled backup automation are not yet available.
+
+
+## Scoped API tokens
+
+Owner-only endpoints:
+
+- `GET /api/admin/api-tokens` lists token metadata. Hashes and secrets are never returned.
+- `POST /api/admin/api-tokens` creates a token and returns its secret once. Provide a `name`, 1–50 configured `groupIds`, `scopes` containing `read` and/or `write`, and `expiresInDays` (0 for no expiry, or 1–365).
+- `POST /api/admin/api-tokens/:id/revoke` immediately revokes a token.
+
+Scoped tokens are stored as SHA-256 hashes, with a six-character hint for identification. The middleware filters `GET /api/bot/groups` to the token's group allowlist and blocks requests outside that allowlist. GET/HEAD requests require `read`; state-changing API calls require `write`. Token use timestamps are recorded.
+
+The legacy shared Bot API token remains active for backward compatibility and is still unrestricted across configured groups. Rotate or retire it after integrations have moved to scoped tokens.
