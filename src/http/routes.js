@@ -771,7 +771,8 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
     });
     await check('Audit log', async () => {
       const auditApi = usedPublicFallback ? new GroupApi({ ...group, apiKey: null }) : api;
-      return `${(await auditApi.fetchAuditLog({ limit: 10 })).entries.length} entries`;
+      const page = await auditApi.fetchAuditLog({ limit: 10 });
+      return `${page.entries.length} entries via ${page.authSource ?? 'unknown credential'}`;
     });
     await check('Member list', async () => `${(await api.listMembersPage()).members.length} sampled`);
     if (group.apiKey) await check('Open Cloud key', async () => ((await api.countCloudMemberships(1)) ? 'reachable' : 'reachable'));
