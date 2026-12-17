@@ -278,6 +278,7 @@ const ROUTES = {
   incident: { title: 'Raid recovery', sub: 'Review historical actions and restore roles in small batches', render: renderIncident },
   members: { title: 'Members', sub: 'Search, filter and act on group members', render: renderMembers },
   staff: { title: 'Staff activity', sub: 'Review staff actions and audit-backed activity patterns', render: renderStaffActivity },
+  snapshots: { title: 'Group snapshots', sub: 'Compare recorded membership and visible role assignments', render: renderSnapshots },
   ranking: { title: 'Ranking', sub: 'Bulk rank and kick tools', render: renderRanking },
   alerts: { title: 'Alerts', sub: 'Raid and abuse detections', render: renderAlerts },
   protection: { title: 'Protection', sub: 'Detection thresholds and automation', render: renderProtection },
@@ -1695,6 +1696,97 @@ async function renderApprovals() {
       await renderApprovals();
     } catch (err) { toast(err.message, 'error'); }
   }));
+}
+
+// ---------------------------------------------------------------------------
+// Group snapshots
+// ---------------------------------------------------------------------------
+async function renderSnapshots() {
+  if (!state.groupId) return needGroup();
+  const view = $('#view');
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading group snapshots…</div>';
+  const data = await api('/api/groups/' + state.groupId + '/snapshots?limit=100');
+  const snapshots = data.snapshots ?? [];
+  const canCapture = ['owner', 'administrator'].includes(state.user?.role);
+  const selectedFrom = snapshots[1]?.id ?? '';
+  const selectedTo = snapshots[0]?.id ?? '';
+  view.innerHTML = `
+    <div class="row-between" style="gap:12px;flex-wrap:wrap;margin-bottom:14px">
+      <p class="muted small">A snapshot is created after a group member sync. Partial syncs are labelled incomplete and should not be treated as a full membership record.</p>
+      ${canCapture ? '<button class="btn btn-primary" id="snapshot-capture">↻ Sync and capture</button>' : ''}
+    </div>
+    <div class="card">
+      <div class="row-between"><h3>Snapshot history</h3><span class="muted small">${snapshots.length} saved</span></div>
+      <div class="table-wrap" style="margin-top:12px">
+        <table>
+          <thead><tr><th>Snapshot</th><th>Captured</th><th>Members</th><th>Roles</th><th>Status</th><th>Source</th></tr></thead>
+          <tbody>
+            ${snapshots.length ? snapshots.map((snapshot) => `
+              <tr>
+                <td><strong>#${snapshot.id}</strong><div class="muted small">${esc(snapshot.note ?? '')}</div></td>
+                <td class="small">${esc(fmtDateTime(snapshot.created_at))}</td>
+                <td>${esc(snapshot.member_count)}</td>
+                <td>${esc(snapshot.role_count)}</td>
+                <td><span class="chip ${snapshot.complete ? 'good' : 'warning'}">${snapshot.complete ? 'Complete member list' : 'Partial member list'}</span></td>
+                <td class="small muted">${esc(snapshot.source)}</td>
+              </tr>`).join('') : '<tr><td colspan="6"><div class="empty">No snapshots yet. Run a group sync to capture the first snapshot.</div></td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h3>Compare snapshots</h3>
+      <p class="muted small">Compare members added or removed and changes to the highest visible role assignment.</p>
+      ${snapshots.length >= 2 ? `
+        <div class="grid grid-2" style="margin-top:12px">
+          <div class="field"><label>Older snapshot</label><select id="snapshot-from">${snapshots.map((snapshot) => '<option value="' + snapshot.id + '" ' + (snapshot.id === selectedFrom ? 'selected' : '') + '>#' + snapshot.id + ' · ' + esc(fmtDateTime(snapshot.created_at)) + '</option>').join('')}</select></div>
+          <div class="field"><label>Newer snapshot</label><select id="snapshot-to">${snapshots.map((snapshot) => '<option value="' + snapshot.id + '" ' + (snapshot.id === selectedTo ? 'selected' : '') + '>#' + snapshot.id + ' · ' + esc(fmtDateTime(snapshot.created_at)) + '</option>').join('')}</select></div>
+        </div>
+        <button class="btn btn-primary" id="snapshot-compare" style="margin-top:12px">Compare selected snapshots</button>
+        <div id="snapshot-diff" style="margin-top:14px"></div>
+      ` : '<div class="empty" style="margin-top:12px">At least two snapshots are needed to compare group changes.</div>'}
+    </div>
+    <div class="warn-box" style="margin-top:14px">Role coverage is the highest role exposed by the member-list endpoint. Roblox multi-role memberships may contain additional roles that this snapshot does not enumerate. Do not use these snapshots as a complete multi-role restore source.</div>
+  `;
+
+  if ($('#snapshot-capture')) $('#snapshot-capture').addEventListener('click', async () => {
+    if (!confirm('Sync the selected group and capture a new membership snapshot? This performs read-only Roblox API requests.')) return;
+    const button = $('#snapshot-capture');
+    button.disabled = true;
+    button.textContent = 'Syncing…';
+    try {
+      const result = await api('/api/groups/' + state.groupId + '/sync?pages=100', { method: 'POST', body: {} });
+      toast(result.snapshotComplete ? 'Complete member snapshot captured' : 'Partial snapshot captured. More pages remain.', result.snapshotComplete ? 'success' : 'info', 6000);
+      await renderSnapshots();
+    } catch (err) {
+      toast(err.message, 'error', 6000);
+      button.disabled = false;
+      button.textContent = '↻ Sync and capture';
+    }
+  });
+
+  if ($('#snapshot-compare')) $('#snapshot-compare').addEventListener('click', async () => {
+    const from = $('#snapshot-from').value;
+    const to = $('#snapshot-to').value;
+    if (from === to) return toast('Choose two different snapshots', 'error');
+    const result = await api('/api/groups/' + state.groupId + '/snapshots/compare?from=' + encodeURIComponent(from) + '&to=' + encodeURIComponent(to));
+    const incomplete = !result.from.complete || !result.to.complete;
+    $('#snapshot-diff').innerHTML = `
+      ${incomplete ? '<div class="warn-box small">At least one snapshot is partial. The comparison covers only members captured in those sync pages.</div>' : ''}
+      <div class="grid grid-4" style="margin-top:10px">
+        ${statCard('Added', result.totals.added, 'members')}
+        ${statCard('Removed', result.totals.removed, 'members')}
+        ${statCard('Role changes', result.totals.changed, 'highest visible role')}
+        ${statCard('Unchanged', result.totals.unchanged, 'members')}
+      </div>
+      <div class="stack" style="margin-top:12px;gap:12px">
+        ${result.added.length ? '<div><h4>Added members</h4><div class="small">' + result.added.map((member) => esc(member.username ?? member.userId) + ' · ' + esc(member.userId)).join('<br>') + '</div></div>' : ''}
+        ${result.removed.length ? '<div><h4>Removed members</h4><div class="small">' + result.removed.map((member) => esc(member.username ?? member.userId) + ' · ' + esc(member.userId)).join('<br>') + '</div></div>' : ''}
+        ${result.changed.length ? '<div><h4>Visible role changes</h4><div class="stack small">' + result.changed.map((item) => '<div>' + esc(item.username ?? item.userId) + ' · ' + esc(item.userId) + '<div class="muted">' + esc(item.before.roleName ?? item.before.roleId ?? 'Unknown') + ' → ' + esc(item.after.roleName ?? item.after.roleId ?? 'Unknown') + '</div></div>').join('') + '</div></div>' : ''}
+        ${!result.totals.added && !result.totals.removed && !result.totals.changed ? '<div class="empty">No membership or visible-role differences were found.</div>' : ''}
+      </div>
+    `;
+  });
 }
 
 // ---------------------------------------------------------------------------
