@@ -78,7 +78,7 @@ export class Monitor {
         try {
           const result = await this.pollGroup(group);
           const previous = this.getConnectionStatus(group.id);
-          const warning = result?.readOnlyFallback === true;
+          const warning = result?.credentialWarning === true;
           this.setGroupHealth(group.id, {
             status: warning ? 'credential_warning' : 'connected',
             consecutiveFailures: 0,
@@ -147,8 +147,10 @@ export class Monitor {
     // Keep a fallback poll on the cookie consistently, including filtered pages.
     const auditApi = usedPublicFallback ? new GroupApi({ ...group, apiKey: null }) : api;
     let page;
+    let auditUsedCookieFallback = usedPublicFallback;
     try {
       page = await auditApi.fetchAuditLog({ limit: 100, sortOrder: 'Desc' });
+      auditUsedCookieFallback ||= page.authSource === 'cookie';
     } catch (err) {
       this.store.updateGroupState(group.id, { lastError: err.message, lastPolledAt: new Date().toISOString() });
       throw err;
@@ -161,6 +163,7 @@ export class Monitor {
     for (const actionType of JOIN_AUDIT_TYPES) {
       try {
         const joinPage = await auditApi.fetchAuditLog({ limit: 50, actionType, sortOrder: 'Desc' });
+        auditUsedCookieFallback ||= joinPage.authSource === 'cookie';
         joinEntries.push(...joinPage.entries);
       } catch (err) {
         // An auth failure invalidates the whole batch. Do not import the
@@ -214,9 +217,11 @@ export class Monitor {
 
     this.store.updateGroupState(group.id, {
       lastPolledAt: new Date().toISOString(),
-      lastError: usedPublicFallback ? 'Open Cloud key rejected; using public roles and cookie audit. Protection auto-reverts paused. Private roles may be missing.' : null,
+      lastError: usedPublicFallback
+        ? 'Open Cloud key rejected; using public roles and cookie audit. Protection auto-reverts paused. Private roles may be missing.'
+        : auditUsedCookieFallback ? 'Open Cloud audit authentication was rejected; audit polling is using the cookie fallback.' : null,
     });
-    return { readOnlyFallback: usedPublicFallback };
+    return { readOnlyFallback: usedPublicFallback, credentialWarning: auditUsedCookieFallback };
   }
 
   async handleEntry({ group, entry, rolesById, ownerId }) {
