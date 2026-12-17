@@ -688,7 +688,8 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     if (!usedPublicFallback) store.replaceRoles(group.id, roles);
     let cursor = null;
     let count = 0;
-    const maxPages = Number(ctx.query.get('pages') ?? 20);
+    const snapshotMembers = [];
+    const maxPages = Math.max(1, Math.min(100, Math.trunc(Number(ctx.query.get('pages')) || 20)));
     for (let page = 0; page < maxPages; page += 1) {
       const { members, next } = await api.listMembersPage(cursor);
       const enriched = members.map((m) => {
@@ -696,11 +697,55 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
         return { ...m, rank: role?.rank ?? m.rank, roleName: role?.name ?? m.roleName };
       });
       store.upsertMembers(group.id, enriched);
+      snapshotMembers.push(...enriched);
       count += enriched.length;
       cursor = next;
       if (!cursor) break;
     }
-    sendJson(ctx.res, 200, { ok: true, roles: roles.length, members: count, complete: !cursor, readOnlyFallback: usedPublicFallback });
+    const snapshot = store.createGroupSnapshot({
+      groupId: group.id,
+      source: 'member-sync',
+      complete: !cursor,
+      roleCoverage: 'highest-visible-role',
+      members: snapshotMembers,
+      roles,
+      note: usedPublicFallback ? 'Snapshot captured using a public role fallback; private roles may be omitted.' : 'Stores the highest visible role from the member list; it does not enumerate every role on multi-role memberships.',
+    });
+    sendJson(ctx.res, 200, {
+      ok: true,
+      roles: roles.length,
+      members: count,
+      complete: !cursor,
+      readOnlyFallback: usedPublicFallback,
+      snapshotId: snapshot.id,
+      snapshotComplete: snapshot.complete,
+    });
+  });
+
+  // ---- group snapshots ----
+  r.get('/api/groups/:id/snapshots', authenticated, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    const snapshots = store.listGroupSnapshots(group.id, ctx.query.get('limit') ?? 50);
+    sendJson(ctx.res, 200, { snapshots });
+  });
+
+  r.get('/api/groups/:id/snapshots/compare', authenticated, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    const fromId = Number(ctx.query.get('from'));
+    const toId = Number(ctx.query.get('to'));
+    if (!Number.isSafeInteger(fromId) || fromId <= 0 || !Number.isSafeInteger(toId) || toId <= 0) {
+      throw new HttpError(400, 'Provide valid from and to snapshot IDs');
+    }
+    const comparison = store.compareGroupSnapshots(group.id, fromId, toId);
+    if (!comparison) throw new HttpError(404, 'One or both snapshots were not found for this group');
+    sendJson(ctx.res, 200, comparison);
+  });
+
+  r.get('/api/groups/:id/snapshots/:snapshotId', authenticated, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    const snapshot = store.getGroupSnapshot(ctx.params.snapshotId);
+    if (!snapshot || snapshot.snapshot.group_id !== group.id) throw new HttpError(404, 'Snapshot not found');
+    sendJson(ctx.res, 200, snapshot);
   });
 
   // ---- roles ----
