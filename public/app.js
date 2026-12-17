@@ -254,6 +254,7 @@ function openAddGroup() {
 const ROUTES = {
   overview: { title: 'Overview', sub: 'Health, activity and recent alerts', render: renderOverview },
   incidents: { title: 'Incident Center', sub: 'Correlated security events, response timelines, and resolution', render: renderIncidents },
+  approvals: { title: 'Approvals', sub: 'Review bulk actions before they reach Roblox', render: renderApprovals },
   audit: { title: 'Audit log', sub: 'Every group action, revertible in one click', render: renderAudit },
   incident: { title: 'Raid recovery', sub: 'Review historical actions and restore roles in small batches', render: renderIncident },
   members: { title: 'Members', sub: 'Search, filter and act on group members', render: renderMembers },
@@ -1571,6 +1572,108 @@ async function renderSettings() {
       toast(err.message, 'error');
     }
   });
+}
+
+// ---------------------------------------------------------------------------
+// Approval queue
+// ---------------------------------------------------------------------------
+async function renderApprovals() {
+  if (!state.groupId) return needGroup();
+  const view = $('#view');
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading approvals…</div>';
+  const data = await api('/api/approvals?groupId=' + state.groupId + '&limit=100');
+  const canRequest = ['owner', 'administrator', 'moderator'].includes(state.user?.role);
+  const canApprove = ['owner', 'administrator'].includes(state.user?.role);
+  const approvals = data.approvals ?? [];
+  const statusChip = (status) => ['completed','approved'].includes(status) ? 'good' : ['failed','rejected','stale','expired','unknown'].includes(status) ? 'bad' : status === 'pending' ? 'warning' : '';
+  view.innerHTML = `
+    ${canRequest ? `
+      <div class="card" style="margin-bottom:16px">
+        <h3>Submit an operation for approval</h3>
+        <p class="muted small">Bulk role changes and kicks require a second administrator. The exact target list is reviewed again before execution.</p>
+        <form id="approval-create" style="margin-top:12px">
+          <div class="grid grid-2">
+            <div class="field"><label>Operation</label><select name="operation"><option value="add">Add a role to members</option><option value="remove">Remove a role from members</option><option value="kick">Kick members</option></select></div>
+            <div class="field"><label>Role ID <span class="muted">(for add/remove)</span></label><input name="roleId" type="number" min="1" placeholder="Roblox group role ID" /></div>
+          </div>
+          <div class="field"><label>Members</label><textarea name="users" rows="4" placeholder="Enter Roblox user IDs or usernames, one per line or comma-separated" required></textarea></div>
+          <div class="row"><button class="btn btn-primary" type="submit">Submit for approval</button><span class="muted small">Up to 25 role changes or 50 kicks per request.</span></div>
+        </form>
+      </div>
+    ` : ''}
+    <div class="card">
+      <div class="row-between"><h3>Operation requests</h3><span class="muted small">${approvals.length} shown</span></div>
+      <div class="stack" style="margin-top:12px;gap:12px">
+        ${approvals.length ? approvals.map((approval) => {
+          const users = approval.payload?.users ?? [];
+          const targets = approval.preview?.entries ?? [];
+          const notes = targets.filter((entry) => !entry.ready);
+          return `
+            <div class="card" style="padding:14px">
+              <div class="row-between" style="gap:12px;flex-wrap:wrap">
+                <div><strong>Request #${approval.id} · ${esc(approval.operation.toUpperCase())}</strong><div class="muted small">${esc(approval.group_name ?? 'Group ' + approval.group_id)} · Requested by ${esc(approval.requester_username)}</div></div>
+                <span class="chip ${statusChip(approval.status)}">${esc(approval.status.replaceAll('_',' '))}</span>
+              </div>
+              <div class="muted small" style="margin-top:8px">${users.length} target(s) · ${approval.operation === 'kick' ? 'Member removal' : 'Role ID ' + esc(approval.payload?.roleId)} · Expires ${timeAgo(approval.expires_at)}</div>
+              <div class="small" style="margin-top:8px">Targets: ${targets.filter((entry) => entry.ready).map((entry) => esc(entry.username ?? entry.userId)).join(', ') || users.map(esc).join(', ')}</div>
+              ${notes.length ? '<div class="warn-box small" style="margin-top:8px">Some submitted entries were skipped during the original preview.</div>' : ''}
+              ${approval.approver_username ? '<div class="muted small" style="margin-top:6px">Reviewed by ' + esc(approval.approver_username) + (approval.decision_note ? ' · ' + esc(approval.decision_note) : '') + '</div>' : ''}
+              ${approval.result?.results ? '<div class="muted small" style="margin-top:6px">Results: ' + approval.result.results.map((result) => esc(result.username ?? result.userId) + ' ' + esc(result.status ?? (result.ok ? 'success' : 'failed'))).join(' · ') + '</div>' : ''}
+              ${approval.status === 'pending' ? `
+                <div class="row" style="margin-top:10px">
+                  ${canApprove && approval.requester_id !== state.user?.id ? '<button class="btn btn-primary btn-sm approval-approve" data-id="' + approval.id + '">Approve and execute</button><button class="btn btn-sm approval-reject" data-id="' + approval.id + '">Reject</button>' : ''}
+                  ${approval.requester_id === state.user?.id ? '<button class="btn btn-sm approval-cancel" data-id="' + approval.id + '">Cancel request</button>' : ''}
+                </div>
+              ` : ''}
+            </div>`;
+        }).join('') : '<div class="empty">No operation requests for this group.</div>'}
+      </div>
+    </div>
+    <div class="warn-box" style="margin-top:12px">Approval does not guarantee success. Roblox permissions, group membership, watchlists, credentials, and role details are checked again. Unknown outcomes must be verified on Roblox before retrying.</div>
+  `;
+
+  const form = $('#approval-create');
+  if (form) form.addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const values = Object.fromEntries(new FormData(form).entries());
+    const users = String(values.users).split(/[\n,]+/).map((value) => value.trim()).filter(Boolean);
+    const payload = { operation: values.operation, users };
+    if (values.operation !== 'kick') payload.roleId = Number(values.roleId);
+    try {
+      await api('/api/groups/' + state.groupId + '/approvals', { method: 'POST', body: payload });
+      toast('Approval request submitted', 'success');
+      await renderApprovals();
+    } catch (err) { toast(err.message, 'error'); }
+  });
+
+  $('.approval-approve').forEach((button) => button.addEventListener('click', async () => {
+    if (!confirm('Approve this request and execute the reviewed operation on Roblox?')) return;
+    const note = prompt('Optional approval note:') ?? '';
+    try {
+      const result = await api('/api/approvals/' + button.dataset.id + '/approve', { method: 'POST', body: { note } });
+      toast('Approval processed: ' + result.approval.status, result.approval.status === 'completed' ? 'success' : 'error', 6000);
+      await renderApprovals();
+    } catch (err) { toast(err.message, 'error'); await renderApprovals(); }
+  }));
+
+  $('.approval-reject').forEach((button) => button.addEventListener('click', async () => {
+    const note = prompt('Reason for rejecting this request:') ?? '';
+    if (!confirm('Reject this operation request?')) return;
+    try {
+      await api('/api/approvals/' + button.dataset.id + '/reject', { method: 'POST', body: { note } });
+      toast('Request rejected', 'success');
+      await renderApprovals();
+    } catch (err) { toast(err.message, 'error'); }
+  }));
+
+  $('.approval-cancel').forEach((button) => button.addEventListener('click', async () => {
+    if (!confirm('Cancel this pending request?')) return;
+    try {
+      await api('/api/approvals/' + button.dataset.id + '/cancel', { method: 'POST', body: {} });
+      toast('Request cancelled', 'success');
+      await renderApprovals();
+    } catch (err) { toast(err.message, 'error'); }
+  }));
 }
 
 // ---------------------------------------------------------------------------
