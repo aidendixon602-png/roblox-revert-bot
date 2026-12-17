@@ -308,6 +308,41 @@ function route() {
 window.addEventListener('hashchange', route);
 $('#refresh-btn').addEventListener('click', () => route());
 
+// Refresh read-heavy dashboard views automatically. Do not interrupt forms,
+// filters, dialogs, hidden tabs, or an in-flight request.
+let pageRefreshInFlight = false;
+const AUTO_REFRESH_PAGES = new Set([
+  'overview', 'incidents', 'audit', 'incident', 'staff', 'snapshots', 'alerts', 'diagnostics',
+]);
+async function refreshVisiblePage() {
+  if (pageRefreshInFlight || document.hidden || !state.user) return;
+  if ($('#app-view').classList.contains('hidden') || !AUTO_REFRESH_PAGES.has(state.page)) return;
+  if ($('#modal-root').innerHTML.trim()) return;
+  const active = document.activeElement;
+  if (active?.matches?.('input, textarea, select, [contenteditable="true"]')) return;
+
+  const page = state.page;
+  const renderer = ROUTES[page]?.render;
+  if (!renderer) return;
+  pageRefreshInFlight = true;
+  const scrollY = window.scrollY;
+  try {
+    await renderer();
+    if (state.page === page) window.scrollTo({ top: scrollY, behavior: 'instant' });
+  } catch (err) {
+    console.warn('Automatic dashboard refresh failed:', err);
+  } finally {
+    pageRefreshInFlight = false;
+  }
+}
+setInterval(refreshVisiblePage, 15_000);
+document.addEventListener('visibilitychange', () => {
+  if (!document.hidden) {
+    refreshVisiblePage();
+    refreshBadge();
+  }
+});
+
 $('#panic-btn').addEventListener('click', async () => {
   if (!state.groupId) return toast('Add a group first', 'error');
   openModal({
