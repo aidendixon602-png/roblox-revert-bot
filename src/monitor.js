@@ -50,6 +50,15 @@ export class Monitor {
     };
   }
 
+  resetGroupConnection(groupId) {
+    const previous = this.getConnectionStatus(groupId);
+    this.groupHealth.set(Number(groupId), {
+      status: 'pending', consecutiveFailures: 0, lastSuccessAt: previous.lastSuccessAt ?? null,
+      lastError: null, nextRetryAt: 0, manualActionRequired: false,
+    });
+    logger.info(`Group ${groupId}: credentials changed; connection checks resumed immediately.`);
+  }
+
   setGroupHealth(groupId, patch) {
     const previous = this.groupHealth.get(Number(groupId)) ?? {
       status: 'pending', consecutiveFailures: 0, lastSuccessAt: null,
