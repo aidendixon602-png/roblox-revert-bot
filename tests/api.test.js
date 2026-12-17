@@ -271,3 +271,54 @@ test('Owner can create integrity-checked database backups', async () => {
   assert.equal(listed.res.status, 200);
   assert.ok(listed.data.backups.some((backup) => backup.name === create.data.backup.name));
 });
+
+
+test('scoped API tokens enforce group and read/write permissions and can be revoked', async () => {
+  const ownerCookie = await loginCookie();
+  ctx.store.upsertGroup({ id: 67890, name: 'Scoped Token Group' });
+  ctx.store.upsertGroup({ id: 67891, name: 'Outside Scope Group' });
+
+  const created = await call('/api/admin/api-tokens', {
+    method: 'POST',
+    body: { name: 'Read-only integration', groupIds: [67890], scopes: ['read'], expiresInDays: 30 },
+    cookie: ownerCookie,
+  });
+  assert.equal(created.res.status, 201);
+  assert.ok(created.data.token.startsWith('rbx_'));
+  assert.equal(created.data.apiToken.name, 'Read-only integration');
+  assert.equal(Object.hasOwn(created.data.apiToken, 'token_hash'), false);
+
+  const token = created.data.token;
+  const list = await fetch(`${base}/api/bot/groups`, { headers: { Authorization: 'Bearer ' + token } });
+  assert.equal(list.status, 200);
+  const groups = await list.json();
+  assert.deepEqual(groups.map((group) => group.id), [67890]);
+
+  const allowedRead = await fetch(`${base}/api/bot/groups/67890/roles`, { headers: { Authorization: 'Bearer ' + token } });
+  assert.equal(allowedRead.status, 200);
+
+  const outsideGroup = await fetch(`${base}/api/bot/groups/67891/roles`, { headers: { Authorization: 'Bearer ' + token } });
+  assert.equal(outsideGroup.status, 403);
+
+  const writeDenied = await fetch(`${base}/api/bot/groups/67890/role-operations/preview`, {
+    method: 'POST',
+    headers: { Authorization: 'Bearer ' + token, 'Content-Type': 'application/json' },
+    body: JSON.stringify({ operation: 'add', roleId: 2, users: [123] }),
+  });
+  assert.equal(writeDenied.status, 403);
+
+  const listedTokens = await call('/api/admin/api-tokens', { cookie: ownerCookie });
+  assert.equal(listedTokens.res.status, 200);
+  assert.ok(listedTokens.data.tokens.some((row) => row.id === created.data.apiToken.id));
+  assert.equal(Object.hasOwn(listedTokens.data.tokens[0], 'token_hash'), false);
+
+  const revoked = await call('/api/admin/api-tokens/' + created.data.apiToken.id + '/revoke', {
+    method: 'POST',
+    body: {},
+    cookie: ownerCookie,
+  });
+  assert.equal(revoked.res.status, 200);
+
+  const deniedAfterRevoke = await fetch(`${base}/api/bot/groups`, { headers: { Authorization: 'Bearer ' + token } });
+  assert.equal(deniedAfterRevoke.status, 401);
+});
