@@ -6,7 +6,8 @@ import {
   setSessionCookie,
   clearSessionCookie,
   getSession,
-  requireAuth,
+  authenticated,
+  requireOwner,
   csrfGuard,
   changePassword,
   ensureApiToken,
@@ -16,7 +17,7 @@ import { GroupApi, resolveUser, getUserThumbnails, getGroupIcon } from '../roblo
 import { DEFAULT_POLICY } from '../db.js';
 import { RevertEngine } from '../revert.js';
 import { maybeNotify } from '../notify.js';
-import { toCsv, parseDuration, safeJsonParse, randomToken } from '../util.js';
+import { toCsv, parseDuration, safeJsonParse, randomToken, hashPassword } from '../util.js';
 import { logger } from '../logger.js';
 import { joinGateConfigOf } from '../joinGateConfig.js';
 import { IncidentRecovery } from '../incidentRecovery.js';
@@ -29,6 +30,15 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
   const reverter = new RevertEngine({ store, logger });
   const incident = new IncidentRecovery(store);
   const roleOperations = new RoleOperations(store);
+
+  const authenticated = async (ctx, next) => {
+    ctx.store = store;
+    return requireAuth(ctx, next);
+  };
+  const ownerOnly = async (ctx, next) => {
+    ctx.store = store;
+    return requireOwner(ctx, next);
+  };
 
   const freshGroup = (id) => {
     const group = store.getGroup(id);
@@ -58,26 +68,91 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
   });
 
   r.post('/api/logout', async (ctx) => {
-    const session = getSession(ctx.req);
+    const session = getSession(ctx.req, store);
     if (session) logout(session.token);
     clearSessionCookie(ctx.res);
     sendJson(ctx.res, 200, { ok: true });
   });
 
+  // ---- dashboard account administration ----
+  r.get('/api/admin/users', authenticated, ownerOnly, async (ctx) => {
+    sendJson(ctx.res, 200, { users: store.listAccounts() });
+  });
+
+  r.post('/api/admin/users', authenticated, ownerOnly, csrfGuard, async (ctx) => {
+    const body = await readJsonBody(ctx.req);
+    const username = String(body.username ?? '').trim();
+    const password = String(body.password ?? '');
+    const role = String(body.role ?? 'auditor');
+    if (!/^[A-Za-z0-9_.-]{3,32}$/.test(username)) throw new HttpError(400, 'Username must be 3–32 characters using letters, numbers, dots, underscores, or hyphens');
+    if (password.length < 12) throw new HttpError(400, 'Temporary password must be at least 12 characters');
+    if (!['administrator', 'moderator', 'auditor'].includes(role)) throw new HttpError(400, 'Choose Administrator, Moderator, or Auditor');
+    if (store.getAccountForLogin(username)) throw new HttpError(409, 'That username is already in use');
+    const account = store.createAccount({ username, passwordHash: hashPassword(password), role, active: true });
+    store.recordAccessEvent({ actorId: ctx.session.user.id, actorUsername: ctx.session.user.username, action: 'account.created', targetId: account.id, targetUsername: account.username, detail: 'Role: ' + role });
+    sendJson(ctx.res, 201, { account });
+  });
+
+  r.patch('/api/admin/users/:id', authenticated, ownerOnly, csrfGuard, async (ctx) => {
+    const id = Number(ctx.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) throw new HttpError(400, 'Invalid account ID');
+    const current = store.getAccountForAuth(id);
+    if (!current) throw new HttpError(404, 'Account not found');
+    if (current.role === 'owner') throw new HttpError(400, 'The Owner account must be managed through its own profile and password settings');
+    const body = await readJsonBody(ctx.req);
+    const patch = {};
+    if (body.role !== undefined) {
+      if (!['administrator', 'moderator', 'auditor'].includes(body.role)) throw new HttpError(400, 'Invalid account role');
+      patch.role = body.role;
+    }
+    if (body.active !== undefined) {
+      if (typeof body.active !== 'boolean') throw new HttpError(400, 'active must be true or false');
+      patch.active = body.active;
+    }
+    if (body.username !== undefined) {
+      const username = String(body.username).trim();
+      if (!/^[A-Za-z0-9_.-]{3,32}$/.test(username)) throw new HttpError(400, 'Invalid username');
+      const duplicate = store.getAccountForLogin(username);
+      if (duplicate && duplicate.id !== id) throw new HttpError(409, 'That username is already in use');
+      patch.username = username;
+    }
+    if (body.password !== undefined) {
+      const password = String(body.password);
+      if (password.length < 12) throw new HttpError(400, 'New password must be at least 12 characters');
+      patch.passwordHash = hashPassword(password);
+    }
+    if (body.active === false && current.active && current.id === ctx.session.user.id) throw new HttpError(400, 'You cannot deactivate your own account');
+    const updated = store.updateAccount(id, patch);
+    const changed = Object.keys(patch).filter((key) => key !== 'passwordHash');
+    store.recordAccessEvent({
+      actorId: ctx.session.user.id,
+      actorUsername: ctx.session.user.username,
+      action: body.active === false ? 'account.deactivated' : 'account.updated',
+      targetId: id,
+      targetUsername: updated?.username ?? current.username,
+      detail: changed.length ? 'Updated: ' + changed.join(', ') : (patch.passwordHash ? 'Password reset' : 'No fields changed'),
+    });
+    sendJson(ctx.res, 200, { account: updated });
+  });
+
+  r.get('/api/admin/access-log', authenticated, ownerOnly, async (ctx) => {
+    sendJson(ctx.res, 200, { events: store.listAccessEvents(ctx.query.get('limit') ?? 50) });
+  });
+
   r.get('/api/me', async (ctx) => {
-    const session = getSession(ctx.req);
+    const session = getSession(ctx.req, store);
     sendJson(ctx.res, 200, { authenticated: Boolean(session), user: session?.user ?? null });
   });
 
-  r.post('/api/password', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/password', authenticated, csrfGuard, async (ctx) => {
     const body = await readJsonBody(ctx.req);
-    changePassword(store, body.currentPassword, body.newPassword);
+    changePassword(store, ctx.session.user.id, body.currentPassword, body.newPassword);
     clearSessionCookie(ctx.res);
     sendJson(ctx.res, 200, { ok: true });
   });
 
   // ---- overview ----
-  r.get('/api/overview', requireAuth, async (ctx) => {
+  r.get('/api/overview', authenticated, async (ctx) => {
     const groups = store.listGroups();
     const since = new Date(Date.now() - 24 * 3600_000).toISOString();
     const rows = groups.map((group) => {
@@ -109,7 +184,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
   });
 
   // ---- groups ----
-  r.get('/api/groups', requireAuth, async (ctx) => {
+  r.get('/api/groups', authenticated, async (ctx) => {
     sendJson(
       ctx.res,
       200,
@@ -122,7 +197,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     );
   });
 
-  r.post('/api/groups', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/groups', authenticated, csrfGuard, async (ctx) => {
     const body = await readJsonBody(ctx.req);
     const groupId = Number(body.groupId ?? body.id);
     if (!Number.isInteger(groupId) || groupId <= 0) throw new HttpError(400, 'A numeric Roblox group id is required');
@@ -147,7 +222,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     sendJson(ctx.res, 201, { ...store.getGroup(groupId), apiKey: undefined, cookie: undefined });
   });
 
-  r.get('/api/groups/:id', requireAuth, async (ctx) => {
+  r.get('/api/groups/:id', authenticated, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     sendJson(ctx.res, 200, {
       ...group,
@@ -162,7 +237,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     });
   });
 
-  r.patch('/api/groups/:id', requireAuth, csrfGuard, async (ctx) => {
+  r.patch('/api/groups/:id', authenticated, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     const body = await readJsonBody(ctx.req);
     const patch = {};
@@ -176,13 +251,13 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     sendJson(ctx.res, 200, { ...updated, apiKey: updated.apiKey ? '••••••••' : null, cookie: updated.cookie ? '••••••••' : null });
   });
 
-  r.delete('/api/groups/:id', requireAuth, csrfGuard, async (ctx) => {
+  r.delete('/api/groups/:id', authenticated, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     store.deleteGroup(group.id);
     sendJson(ctx.res, 200, { ok: true });
   });
 
-  r.post('/api/groups/:id/test', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/groups/:id/test', authenticated, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     const api = new GroupApi(group);
     const results = [];
@@ -206,7 +281,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     sendJson(ctx.res, 200, { results, canWrite: api.canWriteCloud || api.canCookie });
   });
 
-  r.post('/api/groups/:id/sync', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/groups/:id/sync', authenticated, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     const api = new GroupApi(group);
     const { roles, usedPublicFallback } = await api.getReadableRoles();
@@ -230,13 +305,13 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
   });
 
   // ---- roles ----
-  r.get('/api/groups/:id/roles', requireAuth, async (ctx) => {
+  r.get('/api/groups/:id/roles', authenticated, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     sendJson(ctx.res, 200, store.listRoles(group.id));
   });
 
   // ---- members ----
-  r.get('/api/groups/:id/members', requireAuth, async (ctx) => {
+  r.get('/api/groups/:id/members', authenticated, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     const { rows, total } = store.listMembers(group.id, {
       search: ctx.query.get('search'),
@@ -281,12 +356,12 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
       rolesListReturned: Array.isArray(member.roles),
     };
   };
-  r.get('/api/groups/:id/members/:userId/roles', requireAuth, async (ctx) => {
+  r.get('/api/groups/:id/members/:userId/roles', authenticated, async (ctx) => {
     sendJson(ctx.res, 200, await readMemberRoles(freshGroup(ctx.params.id), ctx.params.userId));
   });
 
   // ---- audit log ----
-  r.get('/api/groups/:id/audit', requireAuth, async (ctx) => {
+  r.get('/api/groups/:id/audit', authenticated, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     const filters = {
       actionType: ctx.query.get('actionType') || undefined,
@@ -305,7 +380,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     sendJson(ctx.res, 200, { total, actions: rows });
   });
 
-  r.get('/api/groups/:id/audit/export', requireAuth, async (ctx) => {
+  r.get('/api/groups/:id/audit/export', authenticated, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     const { rows } = store.listActions(group.id, { limit: 500, ...readFilters(ctx) });
     const columns = [
@@ -328,7 +403,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     });
   });
 
-  r.post('/api/groups/:id/audit/pull', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/groups/:id/audit/pull', authenticated, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     const result = await monitor.pollGroup(group);
     const { total } = store.listActions(group.id, { limit: 1 });
@@ -336,11 +411,11 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
   });
 
   // Persist harmless form values per group; never persist executable previews.
-  r.get('/api/groups/:id/incident/draft', requireAuth, async (ctx) => {
+  r.get('/api/groups/:id/incident/draft', authenticated, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     sendJson(ctx.res, 200, safeJsonParse(store.getSetting(`incident.draft.${group.id}`), null));
   });
-  r.put('/api/groups/:id/incident/draft', requireAuth, csrfGuard, async (ctx) => {
+  r.put('/api/groups/:id/incident/draft', authenticated, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     const body = await readJsonBody(ctx.req);
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'A JSON object is required');
@@ -361,31 +436,31 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     store.setSetting(`incident.draft.${group.id}`, JSON.stringify(draft));
     sendJson(ctx.res, 200, draft);
   });
-  r.get('/api/groups/:id/incident/archive', requireAuth, async (ctx) => {
+  r.get('/api/groups/:id/incident/archive', authenticated, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     sendJson(ctx.res, 200, store.listIncidentArchive(group.id, { offset: ctx.query.get('offset'), limit: ctx.query.get('limit') }));
   });
-  r.get('/api/groups/:id/incident/history', requireAuth, async (ctx) => {
+  r.get('/api/groups/:id/incident/history', authenticated, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     sendJson(ctx.res, 200, store.listRevertsPage({ groupId: group.id, kind: 'incident-role-assignment', limit: ctx.query.get('limit'), offset: ctx.query.get('offset') }));
   });
 
   // Historical recovery is isolated from the live monitor; fetching does not trigger automation.
-  r.post('/api/groups/:id/incident/search', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/groups/:id/incident/search', authenticated, csrfGuard, async (ctx) => {
     sendJson(ctx.res, 200, await incident.search(freshGroup(ctx.params.id), ctx.session.token, await readJsonBody(ctx.req)));
   });
-  r.post('/api/groups/:id/incident/:token/next', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/groups/:id/incident/:token/next', authenticated, csrfGuard, async (ctx) => {
     sendJson(ctx.res, 200, await incident.next(freshGroup(ctx.params.id), ctx.session.token, ctx.params.token));
   });
-  r.post('/api/groups/:id/incident/:token/preview', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/groups/:id/incident/:token/preview', authenticated, csrfGuard, async (ctx) => {
     sendJson(ctx.res, 200, incident.preview(freshGroup(ctx.params.id), ctx.session.token, ctx.params.token, await readJsonBody(ctx.req)));
   });
-  r.post('/api/groups/:id/incident/:token/execute', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/groups/:id/incident/:token/execute', authenticated, csrfGuard, async (ctx) => {
     sendJson(ctx.res, 200, await incident.execute(freshGroup(ctx.params.id), ctx.session.token, ctx.params.token, await readJsonBody(ctx.req)));
   });
 
   // ---- reverts ----
-  r.post('/api/groups/:id/audit/:actionId/revert', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/groups/:id/audit/:actionId/revert', authenticated, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     const action = store.getAction(ctx.params.actionId);
     if (!action || action.group_id !== group.id) throw new HttpError(404, 'Action not found');
@@ -394,7 +469,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     sendJson(ctx.res, result.ok ? 200 : 422, result);
   });
 
-  r.post('/api/groups/:id/revert-actor', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/groups/:id/revert-actor', authenticated, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     const body = await readJsonBody(ctx.req);
     if (!body.actorId) throw new HttpError(400, 'actorId is required');
@@ -408,7 +483,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     sendJson(ctx.res, 200, { results, reverted: results.filter((x) => x.ok).length });
   });
 
-  r.post('/api/groups/:id/panic', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/groups/:id/panic', authenticated, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     const body = await readJsonBody(ctx.req);
     const ms = parseDuration(body.window ?? '15m') ?? 15 * 60_000;
@@ -424,17 +499,17 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     sendJson(ctx.res, 200, { results, reverted: results.filter((x) => x.ok).length });
   });
 
-  r.get('/api/groups/:id/reverts', requireAuth, async (ctx) => {
+  r.get('/api/groups/:id/reverts', authenticated, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     sendJson(ctx.res, 200, store.listReverts({ groupId: group.id, limit: ctx.query.get('limit') ?? 100 }));
   });
 
-  r.get('/api/groups/:id/recovery', requireAuth, async (ctx) => {
+  r.get('/api/groups/:id/recovery', authenticated, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     sendJson(ctx.res, 200, store.listRecovery(group.id, ctx.query.get('status') ?? 'pending'));
   });
 
-  r.post('/api/groups/:id/recovery/:recoveryId/restore', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/groups/:id/recovery/:recoveryId/restore', authenticated, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     const entries = store.listRecovery(group.id, 'pending');
     const entry = entries.find((row) => String(row.id) === String(ctx.params.recoveryId));
@@ -445,22 +520,22 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     sendJson(ctx.res, result.ok ? 200 : 422, result);
   });
 
-  r.post('/api/groups/:id/recovery/:recoveryId/dismiss', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/groups/:id/recovery/:recoveryId/dismiss', authenticated, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     store.resolveRecovery(Number(ctx.params.recoveryId), 'dismissed');
     sendJson(ctx.res, 200, { ok: true });
   });
 
   // Multi-role operations require a preview before a live change.
-  r.post('/api/groups/:id/role-operations/preview', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/groups/:id/role-operations/preview', authenticated, csrfGuard, async (ctx) => {
     sendJson(ctx.res, 200, await roleOperations.preview(freshGroup(ctx.params.id), `session:${ctx.session.token}`, await readJsonBody(ctx.req)));
   });
-  r.post('/api/groups/:id/role-operations/execute', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/groups/:id/role-operations/execute', authenticated, csrfGuard, async (ctx) => {
     sendJson(ctx.res, 200, await roleOperations.execute(freshGroup(ctx.params.id), `session:${ctx.session.token}`, await readJsonBody(ctx.req)));
   });
 
   // ---- ranking ----
-  r.post('/api/groups/:id/rank', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/groups/:id/rank', authenticated, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     const body = await readJsonBody(ctx.req);
     const role = resolveRole(group, body);
@@ -494,7 +569,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     sendJson(ctx.res, 200, { results, role: { id: role.id, name: role.name, rank: role.rank } });
   });
 
-  r.post('/api/groups/:id/kick', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/groups/:id/kick', authenticated, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     const body = await readJsonBody(ctx.req);
     const api = new GroupApi(group);
@@ -520,7 +595,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
   });
 
   // ---- join gate ----
-  r.get('/api/groups/:id/join-gate', requireAuth, async (ctx) => {
+  r.get('/api/groups/:id/join-gate', authenticated, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     sendJson(ctx.res, 200, {
       config: joinGateConfigOf(group.policy),
@@ -529,14 +604,14 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     });
   });
 
-  r.post('/api/groups/:id/join-gate/run', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/groups/:id/join-gate/run', authenticated, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     joinGate?.runNow(group.id);
     sendJson(ctx.res, 202, { ok: true, message: 'Join gate pass queued' });
   });
 
   // ---- alerts ----
-  r.get('/api/alerts', requireAuth, async (ctx) => {
+  r.get('/api/alerts', authenticated, async (ctx) => {
     sendJson(
       ctx.res,
       200,
@@ -549,19 +624,19 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     );
   });
 
-  r.post('/api/alerts/:id/ack', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/alerts/:id/ack', authenticated, csrfGuard, async (ctx) => {
     store.acknowledgeAlert(Number(ctx.params.id));
     sendJson(ctx.res, 200, { ok: true });
   });
 
-  r.post('/api/alerts/ack-all', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/alerts/ack-all', authenticated, csrfGuard, async (ctx) => {
     const body = await readJsonBody(ctx.req);
     store.acknowledgeAllAlerts(body.groupId);
     sendJson(ctx.res, 200, { ok: true });
   });
 
   // ---- settings / tokens ----
-  r.get('/api/settings', requireAuth, async (ctx) => {
+  r.get('/api/settings', authenticated, async (ctx) => {
     sendJson(ctx.res, 200, {
       apiToken: ensureApiToken(store),
       pollIntervalSeconds: Math.round(monitor.pollIntervalMs / 1000),
@@ -570,13 +645,13 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     });
   });
 
-  r.post('/api/settings/token/rotate', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/settings/token/rotate', authenticated, csrfGuard, async (ctx) => {
     const token = `rb_${randomToken(24)}`;
     store.setSetting('api.token', token);
     sendJson(ctx.res, 200, { apiToken: token });
   });
 
-  r.post('/api/settings/test-webhook', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/settings/test-webhook', authenticated, csrfGuard, async (ctx) => {
     const body = await readJsonBody(ctx.req);
     const group = freshGroup(body.groupId);
     const result = await maybeNotify({
@@ -587,7 +662,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     sendJson(ctx.res, result.ok ? 200 : 422, result);
   });
 
-  r.post('/api/settings/poll-interval', requireAuth, csrfGuard, async (ctx) => {
+  r.post('/api/settings/poll-interval', authenticated, csrfGuard, async (ctx) => {
     const body = await readJsonBody(ctx.req);
     const seconds = Number(body.seconds);
     if (!Number.isFinite(seconds) || seconds < 10) throw new HttpError(400, 'Interval must be at least 10 seconds');
