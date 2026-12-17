@@ -24,13 +24,13 @@ export class IncidentRecovery {
     if (!positiveId(actorId)) throw new HttpError(400, 'Enter the actor’s numeric Roblox user ID');
     const from = Date.parse(since), to = Date.parse(until);
     if (!Number.isFinite(from) || !Number.isFinite(to) || from > to) throw new HttpError(400, 'Enter a valid start and end time');
-    if (!group.apiKey && !group.cookie) throw new HttpError(400, 'An Open Cloud API key or Roblox cookie is required to search audit history');
+    if (!group.apiKey && !group.cookie) throw new HttpError(400, 'Audit history requires an Open Cloud API key or Roblox cookie. OAuth authorization alone does not authenticate this legacy audit endpoint.');
     this.prune();
     if (this.sessions.size >= MAX_SESSIONS) throw new HttpError(429, 'Too many recovery sessions; try again later');
     const s = { groupId: group.id, owner, actorId: Number(actorId), from, to, expires: Date.now() + TTL, cursor: null, entries: [], processed: new Set() };
-    const { roles, usedPublicFallback } = await new GroupApi(group).getReadableRoles();
+    const { roles, usedPublicFallback } = await new GroupApi(group, { store: this.store }).getReadableRoles();
     if (!roles.length) throw new HttpError(400, 'Could not retrieve group roles');
-    s.readOnly = usedPublicFallback || !group.apiKey;
+    s.readOnly = usedPublicFallback || (!group.apiKey && !group.oauthRefreshToken && !group.oauthAccessToken);
     s.useCookieForAudit = usedPublicFallback;
     if (!usedPublicFallback) this.store.replaceRoles(group.id, roles);
     const page = await this.loadPage(group, s);
@@ -43,7 +43,7 @@ export class IncidentRecovery {
     s.busy = true;
     try {
       const auditGroup = s.useCookieForAudit ? { ...group, apiKey: null } : group;
-      const page = await new GroupApi(auditGroup).fetchAuditLog({ limit: 100, cursor: s.cursor, userId: s.actorId, sortOrder: 'Desc' });
+      const page = await new GroupApi(auditGroup, { store: this.store }).fetchAuditLog({ limit: 100, cursor: s.cursor, userId: s.actorId, sortOrder: 'Desc' });
       // Never infer target users from display names, or trust server-side actor filtering alone.
       s.entries = page.entries.filter((e) => {
         const actualTime = Date.parse(e.raw?.created ?? e.raw?.Created ?? e.raw?.createdAt);
@@ -65,7 +65,7 @@ export class IncidentRecovery {
   preview(group, owner, token, { indexes, roleId }) {
     const s = this.get(token, group.id, owner);
     if (s.busy) throw new HttpError(409, 'Recovery is already running');
-    if (s.readOnly || !group.apiKey) throw new HttpError(400, 'Add a valid Open Cloud API key and search again to preview additive role recovery; cookie-only searches are read-only');
+    if (s.readOnly || (!group.apiKey && !group.oauthRefreshToken && !group.oauthAccessToken)) throw new HttpError(400, 'Add a valid Open Cloud API key or OAuth authorization and search again to preview additive role recovery; cookie-only searches are read-only');
     if (!Array.isArray(indexes) || !indexes.length || indexes.length > BATCH || new Set(indexes).size !== indexes.length || indexes.some((i) => !Number.isInteger(i) || i < 0 || i >= s.entries.length)) throw new HttpError(400, `Select 1–${BATCH} entries from this page`);
     const role = this.store.listRoles(group.id).find((r) => r.role_id === Number(roleId));
     if (!role || role.rank <= 1 || role.rank >= 255) throw new HttpError(400, 'Choose an assignable role');
@@ -79,14 +79,14 @@ export class IncidentRecovery {
   async execute(group, owner, token, { previewId, confirmation }) {
     const s = this.get(token, group.id, owner);
     if (s.busy) throw new HttpError(409, 'Recovery is already running');
-    if (s.readOnly || !group.apiKey) { s.preview = null; throw new HttpError(400, 'Add an Open Cloud API key to restore roles; no change was made'); }
+    if (s.readOnly || (!group.apiKey && !group.oauthRefreshToken && !group.oauthAccessToken)) { s.preview = null; throw new HttpError(400, 'Add an Open Cloud API key or OAuth authorization to restore roles; no change was made'); }
     const plan = s.preview;
     if (!plan || plan.id !== previewId || plan.expires < Date.now() || confirmation !== 'RESTORE') throw new HttpError(400, 'Preview expired or confirmation missing');
     s.preview = null; // single-use, even if a request is repeated
     s.busy = true;
     const results = [];
     try {
-      const api = new GroupApi(group);
+      const api = new GroupApi(group, { store: this.store });
       const currentRoles = await api.getRoles();
       if (!currentRoles.some((r) => r.id === plan.roleId && r.name === plan.roleName && r.rank > 1 && r.rank < 255)) throw new HttpError(409, 'Role changed or disappeared; search and review again');
       // Look up each selected user by filter; never guess membership IDs.
