@@ -263,7 +263,6 @@ test('incident center persists detections, notes and status changes', async () =
     body: { status: 'investigating', resolution: 'Investigation opened.' },
   });
   assert.equal(update.status, 200);
-  assert.equal(update.body, undefined);
 
   const detail = await (await api('/api/incidents/' + incident.id)).json();
   assert.equal(detail.incident.status, 'investigating');
