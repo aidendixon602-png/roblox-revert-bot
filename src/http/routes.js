@@ -183,6 +183,184 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     });
   });
 
+  // ---- two-person approval queue ----
+  r.get('/api/approvals', authenticated, async (ctx) => {
+    const rows = store.listApprovals({
+      groupId: ctx.query.get('groupId') || undefined,
+      status: ctx.query.get('status') || undefined,
+      limit: ctx.query.get('limit') ?? 100,
+    });
+    sendJson(ctx.res, 200, {
+      approvals: rows.map((approval) => {
+        const group = store.getGroup(approval.group_id);
+        return { ...approval, group_name: group?.name ?? null };
+      }),
+    });
+  });
+
+  r.post('/api/groups/:id/approvals', authenticated, csrfGuard, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    const body = await readJsonBody(ctx.req);
+    const operation = String(body.operation ?? '');
+    if (!['add', 'remove', 'kick'].includes(operation)) throw new HttpError(400, 'Operation must be add, remove, or kick');
+    const maxUsers = operation === 'kick' ? 50 : 25;
+    if (!Array.isArray(body.users) || !body.users.length || body.users.length > maxUsers) throw new HttpError(400, 'Provide 1–' + maxUsers + ' users');
+    let payload;
+    let preview;
+    if (operation === 'add' || operation === 'remove') {
+      const roleId = Number(body.roleId);
+      if (!Number.isSafeInteger(roleId) || roleId <= 0) throw new HttpError(400, 'A valid role ID is required');
+      const rolePreview = await roleOperations.preview(group, 'approval-request:' + ctx.session.user.id + ':' + randomToken(8), { operation, roleId, users: body.users });
+      const ready = rolePreview.entries.filter((entry) => entry.ready);
+      if (!ready.length) throw new HttpError(422, 'No eligible members were found in the preview');
+      payload = { operation, roleId, users: ready.map((entry) => entry.userId) };
+      preview = { role: rolePreview.role, entries: rolePreview.entries };
+    } else {
+      if (!group.cookie) throw new HttpError(400, 'A Roblox cookie with group kick permission is required for kick requests');
+      const seen = new Set();
+      const entries = [];
+      for (const input of body.users) {
+        const entry = normalizeUserInput(input);
+        if (!entry) { entries.push({ input, ready: false, reason: 'Invalid user ID or username' }); continue; }
+        try {
+          const user = await resolveUser(entry);
+          if (!user || !Number.isSafeInteger(Number(user.userId)) || Number(user.userId) <= 0) throw new Error('User not found');
+          const userId = Number(user.userId);
+          if (seen.has(userId)) throw new Error('Duplicate user');
+          seen.add(userId);
+          if (group.policy.watchTargetIds.map(Number).includes(userId)) throw new Error('User is on the watch list');
+          entries.push({ userId, username: user.username ?? null, ready: true });
+        } catch (err) { entries.push({ input: entry.username ?? entry.userId, ready: false, reason: err.message }); }
+      }
+      const ready = entries.filter((entry) => entry.ready);
+      if (!ready.length) throw new HttpError(422, 'No eligible members were found in the preview');
+      payload = { operation: 'kick', users: ready.map((entry) => entry.userId) };
+      preview = { entries };
+    }
+    const expiresAt = new Date(Date.now() + 24 * 60 * 60_000).toISOString();
+    const approval = store.createApproval({
+      groupId: group.id,
+      operation,
+      payload,
+      preview,
+      requesterId: ctx.session.user.id,
+      requesterUsername: ctx.session.user.username,
+      expiresAt,
+    });
+    store.recordAccessEvent({
+      actorId: ctx.session.user.id,
+      actorUsername: ctx.session.user.username,
+      action: 'approval.requested',
+      targetId: approval.id,
+      detail: operation + ' request for ' + payload.users.length + ' member(s) in group ' + group.id,
+    });
+    sendJson(ctx.res, 201, { approval: { ...approval, group_name: group.name ?? null } });
+  });
+
+  r.post('/api/approvals/:id/approve', authenticated, csrfGuard, async (ctx) => {
+    const id = Number(ctx.params.id);
+    const approval = store.getApproval(id);
+    if (!approval) throw new HttpError(404, 'Approval request not found');
+    if (approval.status !== 'pending') throw new HttpError(409, 'This approval request is no longer pending');
+    if (Date.parse(approval.expires_at) <= Date.now()) {
+      store.updateApproval(id, { status: 'expired', decidedAt: new Date().toISOString() });
+      throw new HttpError(409, 'This approval request has expired');
+    }
+    if (approval.requester_id === ctx.session.user.id) throw new HttpError(403, 'A different administrator must approve this request');
+    const group = freshGroup(approval.group_id);
+    const body = await readJsonBody(ctx.req);
+    const approvalOwner = 'approval:' + approval.id;
+    let result;
+    let preview = approval.preview;
+    if (approval.operation === 'add' || approval.operation === 'remove') {
+      const currentPreview = await roleOperations.preview(group, approvalOwner, approval.payload);
+      const allReady = currentPreview.previewId && currentPreview.entries.length === approval.payload.users.length && currentPreview.entries.every((entry) => entry.ready);
+      if (!allReady) {
+        store.updateApproval(id, { status: 'stale', preview: currentPreview });
+        throw new HttpError(409, 'One or more members or role details changed. The request is stale and must be submitted again.', { preview: currentPreview });
+      }
+      result = await roleOperations.execute(group, approvalOwner, { previewId: currentPreview.previewId, confirmation: 'APPLY' }, { approved: true });
+      preview = currentPreview;
+    } else if (approval.operation === 'kick') {
+      if (!group.cookie) throw new HttpError(409, 'The group kick credential is no longer configured');
+      const api = new GroupApi(group);
+      const results = [];
+      for (const userId of approval.payload.users) {
+        try {
+          if (group.policy.watchTargetIds.map(Number).includes(Number(userId))) throw new Error('User is on the watch list');
+          const user = await resolveUser({ userId });
+          if (!user) throw new Error('User not found');
+          try {
+            await api.kick(userId);
+          } catch (err) {
+            if (!err.status || err.status >= 500) err.outcomeUnknown = true;
+            throw err;
+          }
+          store.removeMember(group.id, userId);
+          store.addRevert({ groupId: group.id, kind: 'approval-kick', targetUserId: userId, targetName: user.username, status: 'success', message: 'Kicked after approval #' + id, automated: false });
+          results.push({ userId, username: user.username, status: 'success', message: 'Member removed' });
+        } catch (err) {
+          const status = err.outcomeUnknown ? 'unknown' : 'failed';
+          results.push({ userId, status, message: status === 'unknown' ? err.message + '. Verify on Roblox before retrying.' : err.message });
+          store.addRevert({ groupId: group.id, kind: 'approval-kick', targetUserId: userId, status, message: err.message, automated: false });
+        }
+      }
+      result = { operation: 'kick', results };
+    }
+    const statuses = result.results.map((entry) => entry.status ?? (entry.ok ? 'success' : 'failed'));
+    const status = statuses.every((value) => value === 'success') ? 'completed'
+      : statuses.some((value) => value === 'unknown') ? 'unknown'
+      : statuses.some((value) => value === 'success') ? 'partially_completed' : 'failed';
+    const updated = store.updateApproval(id, {
+      status,
+      approverId: ctx.session.user.id,
+      approverUsername: ctx.session.user.username,
+      decisionNote: String(body.note ?? '').slice(0, 500) || null,
+      result,
+      preview,
+      decidedAt: new Date().toISOString(),
+    });
+    store.recordAccessEvent({
+      actorId: ctx.session.user.id,
+      actorUsername: ctx.session.user.username,
+      action: 'approval.' + status,
+      targetId: id,
+      detail: approval.operation + ' in group ' + group.id,
+    });
+    sendJson(ctx.res, 200, { approval: updated, result });
+  });
+
+  r.post('/api/approvals/:id/reject', authenticated, csrfGuard, async (ctx) => {
+    const id = Number(ctx.params.id);
+    const approval = store.getApproval(id);
+    if (!approval) throw new HttpError(404, 'Approval request not found');
+    if (approval.status !== 'pending') throw new HttpError(409, 'This approval request is no longer pending');
+    if (approval.requester_id === ctx.session.user.id) throw new HttpError(403, 'A different administrator must review this request');
+    const body = await readJsonBody(ctx.req);
+    const note = String(body.note ?? '').trim();
+    if (note.length > 500) throw new HttpError(400, 'Decision note must be 500 characters or fewer');
+    const updated = store.updateApproval(id, {
+      status: 'rejected',
+      approverId: ctx.session.user.id,
+      approverUsername: ctx.session.user.username,
+      decisionNote: note || null,
+      decidedAt: new Date().toISOString(),
+    });
+    store.recordAccessEvent({ actorId: ctx.session.user.id, actorUsername: ctx.session.user.username, action: 'approval.rejected', targetId: id, detail: note || approval.operation });
+    sendJson(ctx.res, 200, { approval: updated });
+  });
+
+  r.post('/api/approvals/:id/cancel', authenticated, csrfGuard, async (ctx) => {
+    const id = Number(ctx.params.id);
+    const approval = store.getApproval(id);
+    if (!approval) throw new HttpError(404, 'Approval request not found');
+    if (approval.requester_id !== ctx.session.user.id) throw new HttpError(403, 'Only the requester can cancel this request');
+    if (approval.status !== 'pending') throw new HttpError(409, 'This approval request is no longer pending');
+    const updated = store.updateApproval(id, { status: 'cancelled', decidedAt: new Date().toISOString() });
+    store.recordAccessEvent({ actorId: ctx.session.user.id, actorUsername: ctx.session.user.username, action: 'approval.cancelled', targetId: id });
+    sendJson(ctx.res, 200, { approval: updated });
+  });
+
   // ---- incident center ----
   r.get('/api/incidents', authenticated, async (ctx) => {
     const result = store.listIncidents({
@@ -656,6 +834,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     if (!role) throw new HttpError(400, 'Provide roleId, rank or role name');
     const users = Array.isArray(body.users) ? body.users : [];
     if (!users.length) throw new HttpError(400, 'Provide at least one user (userId or username)');
+    if (users.length > 1) throw new HttpError(403, 'Bulk set-rank is disabled because it can replace members’ other roles. Use reviewed additive role changes instead.');
     const api = new GroupApi(group);
     const results = [];
     for (const raw of users.slice(0, 100)) {
@@ -688,6 +867,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     const body = await readJsonBody(ctx.req);
     const api = new GroupApi(group);
     const users = (Array.isArray(body.users) ? body.users : [body.userId]).filter((u) => u !== undefined && u !== null);
+    if (users.length > 1) throw new HttpError(403, 'Bulk kicks require a second administrator approval. Submit the operation to the approval queue.');
     const results = [];
     for (const raw of users.slice(0, 50)) {
       const entry = normalizeUserInput(raw);
