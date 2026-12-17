@@ -52,7 +52,7 @@ Requirements:
 ### Two-person approval queue
 
 Add configurable approval requirements for high-impact actions:
-- Bulk role additions/removals above a configurable member count.
+- Bulk additive role additions/removals, plus bulk set-rank with an explicit role-replacement warning.
 - Mass kicks or bans.
 - Panic or burst recovery.
 - Changes to protected role policies.
