@@ -396,3 +396,31 @@ test('audit API outages do not silently fall back to a different credential', as
     mockRoblox.state.auditKeyStatus = 0;
   }
 });
+
+
+test('monitor pauses on rejected credentials and never imports a failed audit batch', async () => {
+  mockRoblox.state.auditEntries = [{
+    actor: { user: { userId: 10, username: 'Actor' } },
+    actionType: 'ChangeRank',
+    description: { TargetId: 2, TargetName: 'Member' },
+    created: new Date().toISOString(),
+  }];
+  mockRoblox.state.auditKeyStatus = 401;
+  mockRoblox.state.auditCookieStatus = 401;
+  const before = ctx.store.listActions(555, { limit: 1 }).total;
+  try {
+    await ctx.monitor.tick();
+    const health = ctx.monitor.getConnectionStatus(555);
+    assert.equal(health.status, 'reauth_required');
+    assert.equal(health.manualActionRequired, true);
+    assert.ok(health.retryInSeconds > 14 * 60);
+    assert.equal(ctx.store.listActions(555, { limit: 1 }).total, before);
+    const calls = mockRoblox.state.auditCalls.length;
+    await ctx.monitor.tick();
+    assert.equal(mockRoblox.state.auditCalls.length, calls, 'authentication cooldown prevents repeated requests');
+    assert.equal(ctx.store.listActions(555, { limit: 1 }).total, before);
+  } finally {
+    mockRoblox.state.auditKeyStatus = 0;
+    mockRoblox.state.auditCookieStatus = 0;
+  }
+});
