@@ -133,8 +133,8 @@ export function getSession(req, store) {
 
 const ROLE_PERMISSIONS = {
   owner: ['*'],
-  administrator: ['view_dashboard', 'view_audit', 'view_incidents', 'manage_groups', 'manage_security', 'manage_members', 'perform_recovery', 'manage_alerts', 'manage_settings'],
-  moderator: ['view_dashboard', 'view_audit', 'view_incidents', 'perform_recovery', 'manage_alerts'],
+  administrator: ['view_dashboard', 'view_audit', 'view_incidents', 'manage_groups', 'manage_security', 'manage_members', 'perform_recovery', 'manage_alerts', 'manage_settings', 'manage_incidents', 'request_approval', 'approve_operations'],
+  moderator: ['view_dashboard', 'view_audit', 'view_incidents', 'perform_recovery', 'manage_alerts', 'request_approval'],
   auditor: ['view_dashboard', 'view_audit', 'view_incidents'],
 };
 
@@ -142,6 +142,9 @@ function requiredPermission(method, pathname) {
   const path = pathname.replace(/\/$/, '') || '/';
   if (path.startsWith('/api/admin/')) return 'manage_accounts';
   if (path.startsWith('/api/incidents/') && method !== 'GET') return 'manage_incidents';
+  if (/^\/api\/groups\/\d+\/approvals$/.test(path)) return 'request_approval';
+  if (/^\/api\/approvals\/\d+\/(approve|reject)$/.test(path)) return 'approve_operations';
+  if (/^\/api\/approvals\/\d+\/cancel$/.test(path)) return 'request_approval';
   if (path === '/api/settings' || path.startsWith('/api/settings/')) return method === 'GET' ? 'manage_settings' : 'manage_settings';
   if (path === '/api/groups' && method !== 'GET') return 'manage_groups';
   if (/^\/api\/groups\/\d+$/.test(path) && method !== 'GET') return 'manage_groups';
