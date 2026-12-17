@@ -110,9 +110,9 @@ expire or lack the group's audit permission. Additive multi-role recovery still
 requires an Open Cloud key: do not use the legacy set-rank action for it, because
 that can replace a member's other roles.
 
-The cookie is an account session credential stored unencrypted in the local
-SQLite database and never sent to the browser. Only use it on a host you control,
-protect backups, and never share or commit it.
+The cookie is an account session credential stored in the local SQLite database and never sent to the browser. Configure `CREDENTIAL_ENCRYPTION_KEY` to encrypt saved API keys and cookies at rest with AES-256-GCM; without that setting, credentials remain plaintext in the database. Keep the encryption key separate from database backups. Only use a cookie on a host you control, protect backups, and never share or commit it.
+
+Roblox Open Cloud API keys and `.ROBLOSECURITY` cookies do not expose a general refresh-token endpoint to this application. The monitor validates them through normal API calls, detects HTTP 401/403 rejections, retries authentication failures on a longer cooldown, and marks the group as requiring manual credential replacement. Temporary network/rate-limit failures use progressive backoff. A rejected Open Cloud key can use a configured cookie for supported read-only audit fallback, but the dashboard continues to flag the rejected key.
 
 ### 3. Pick a mode
 
