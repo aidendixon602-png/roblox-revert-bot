@@ -191,6 +191,11 @@ test('owner can create accounts and role permissions are enforced server-side', 
   const settings = await call('/api/settings', { cookie: staffCookie });
   assert.equal(settings.res.status, 403);
 
+  const ownerGroup = await call('/api/groups', { method: 'POST', body: { groupId: 54321, name: 'Permission Test Group' }, cookie: ownerCookie });
+  assert.equal(ownerGroup.res.status, 201);
+  const auditPull = await call('/api/groups/54321/audit/pull', { method: 'POST', body: {}, cookie: staffCookie });
+  assert.equal(auditPull.res.status, 403);
+
   const createGroup = await call('/api/groups', {
     method: 'POST',
     body: { groupId: 54321, name: 'Must Not Be Created' },
@@ -208,6 +213,15 @@ test('owner can create accounts and role permissions are enforced server-side', 
 
   const accessControl = await call('/api/admin/users', { cookie: staffCookie });
   assert.equal(accessControl.res.status, 403);
+
+  const reset = await call('/api/admin/users/' + created.data.account.id, { method: 'PATCH', body: { password: 'replacement-password-456' }, cookie: ownerCookie });
+  assert.equal(reset.res.status, 200);
+  const revokedAfterReset = await call('/api/overview', { cookie: staffCookie });
+  assert.equal(revokedAfterReset.res.status, 401);
+
+  const newLogin = await fetch(`${base}/api/login`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ username: 'audit.viewer', password: 'replacement-password-456' }) });
+  assert.equal(newLogin.status, 200);
+  staffCookie = newLogin.headers.get('set-cookie').split(';')[0];
 
   const disabled = await call('/api/admin/users/' + created.data.account.id, {
     method: 'PATCH',
