@@ -191,6 +191,14 @@ test('owner can create accounts and role permissions are enforced server-side', 
   const settings = await call('/api/settings', { cookie: staffCookie });
   assert.equal(settings.res.status, 403);
 
+  const diagnosticsForAuditor = await call('/api/diagnostics', { cookie: staffCookie });
+  assert.equal(diagnosticsForAuditor.res.status, 403);
+
+  const diagnosticsForOwner = await call('/api/diagnostics', { cookie: ownerCookie });
+  assert.equal(diagnosticsForOwner.res.status, 200);
+  assert.equal(diagnosticsForOwner.data.database.integrity, 'ok');
+  assert.equal(typeof diagnosticsForOwner.data.credentialEncryption.configured, 'boolean');
+
   const ownerGroup = await call('/api/groups', { method: 'POST', body: { groupId: 54321, name: 'Permission Test Group' }, cookie: ownerCookie });
   assert.equal(ownerGroup.res.status, 201);
   const auditPull = await call('/api/groups/54321/audit/pull', { method: 'POST', body: {}, cookie: staffCookie });
