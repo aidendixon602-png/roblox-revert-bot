@@ -225,6 +225,41 @@ test('bulk role changes require a different administrator approval', async () =>
 });
 
 
+test('bulk set-rank requires a second administrator approval', async () => {
+  if (!ctx.store.getAccountForLogin('second.admin')) {
+    const created = await request('/api/admin/users', { body: { username: 'second.admin', password: 'secondary-password-123', role: 'administrator' } });
+    assert.equal(created.status, 201);
+  }
+  mock.state.rankCalls = [];
+  const submitted = await request('/api/groups/555/approvals', {
+    body: { operation: 'rank', roleId: 3, users: [1, 2] },
+  });
+  assert.equal(submitted.status, 201);
+  const approvalId = (await submitted.json()).approval.id;
+
+  const selfApproval = await request('/api/approvals/' + approvalId + '/approve', { body: {} });
+  assert.equal(selfApproval.status, 403);
+  assert.equal(mock.state.rankCalls.length, 0);
+
+  const login = await fetch(`${origin}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'second.admin', password: 'secondary-password-123' }),
+  });
+  assert.equal(login.status, 200);
+  const secondCookie = login.headers.get('set-cookie').split(';')[0];
+
+  const approved = await request('/api/approvals/' + approvalId + '/approve', {
+    auth: secondCookie,
+    body: { note: 'Reviewed legacy set-rank replacement behavior.' },
+  });
+  assert.equal(approved.status, 200);
+  const result = await approved.json();
+  assert.equal(result.approval.status, 'completed');
+  assert.equal(result.result.results.filter((entry) => entry.status === 'success').length, 2);
+  assert.equal(mock.state.rankCalls.length, 2);
+});
+
 test('bulk kicks require a second administrator approval', async () => {
   if (!ctx.store.getAccountForLogin('second.admin')) {
     const created = await request('/api/admin/users', { body: { username: 'second.admin', password: 'secondary-password-123', role: 'administrator' } });
