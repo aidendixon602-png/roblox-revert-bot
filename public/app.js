@@ -149,6 +149,7 @@ function applyNavigationAccess() {
   const hidden = {
     access: !isOwner,
     diagnostics: !isAdministrator,
+    backups: !isOwner,
     settings: !isAdministrator,
     ranking: !isAdministrator,
     protection: !isAdministrator,
@@ -287,6 +288,7 @@ const ROUTES = {
   settings: { title: 'Settings', sub: 'Credentials, API token and maintenance', render: renderSettings },
   access: { title: 'Access control', sub: 'Manage dashboard accounts and review administrative access', render: renderAccessControl },
   diagnostics: { title: 'Diagnostics', sub: 'Monitor health, group connections, and database integrity', render: renderDiagnostics },
+  backups: { title: 'Database backups', sub: 'Create and review consistent local SQLite backups', render: renderBackups },
 };
 
 function route() {
@@ -1966,6 +1968,55 @@ async function openIncidentDetail(id) {
       },
     });
   } catch (err) { toast(err.message, 'error'); }
+}
+
+// ---------------------------------------------------------------------------
+// Database backups
+// ---------------------------------------------------------------------------
+async function renderBackups() {
+  const view = $('#view');
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading backups…</div>';
+  const data = await api('/api/backups');
+  const formatBytes = (value) => value < 1024 ? value + ' B'
+    : value < 1024 * 1024 ? (value / 1024).toFixed(1) + ' KB'
+    : (value / (1024 * 1024)).toFixed(1) + ' MB';
+  view.innerHTML = `
+    <div class="card">
+      <div class="row-between" style="gap:12px;flex-wrap:wrap">
+        <div><h3>Database backups</h3><p class="muted small">Creates a consistent SQLite snapshot and verifies it with a quick integrity check.</p></div>
+        <button class="btn btn-primary" id="backup-create">Create backup now</button>
+      </div>
+      <div class="grid grid-2" style="margin-top:14px">
+        <div class="field"><label>Retention</label><select id="backup-retention"><option value="5">Keep latest 5</option><option value="10" selected>Keep latest 10</option><option value="25">Keep latest 25</option><option value="50">Keep latest 50</option></select></div>
+        <div class="field"><label>Backup location</label><input value="data/backups/" readonly /></div>
+      </div>
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h3>Saved backups</h3>
+      <div class="table-wrap" style="margin-top:12px">
+        <table><thead><tr><th>Backup</th><th>Created</th><th>Size</th></tr></thead>
+        <tbody>${data.backups.length ? data.backups.map((backup) => `
+          <tr><td><strong>${esc(backup.name)}</strong></td><td class="small">${esc(fmtDateTime(backup.createdAt))}</td><td>${formatBytes(backup.sizeBytes)}</td></tr>
+        `).join('') : '<tr><td colspan="3"><div class="empty">No backups have been created yet.</div></td></tr>'}</tbody></table>
+      </div>
+    </div>
+    <div class="warn-box" style="margin-top:14px">Backups contain group settings, audit history, and any saved credentials. When credential encryption is not configured, those credentials remain plaintext in the backup. Store backups and the encryption key securely. Restore is not available from this screen.</div>
+  `;
+  $('#backup-create').addEventListener('click', async () => {
+    if (!confirm('Create a verified backup of the current database?')) return;
+    const button = $('#backup-create');
+    button.disabled = true;
+    button.textContent = 'Creating…';
+    try {
+      const result = await api('/api/backups', { method: 'POST', body: { retention: Number($('#backup-retention').value) } });
+      toast('Backup created and verified', 'success');
+      await renderBackups();
+    } catch (err) {
+      toast(err.message, 'error', 6000);
+      button.disabled = false;
+      button.textContent = 'Create backup now';
+    }
+  });
 }
 
 // ---------------------------------------------------------------------------
