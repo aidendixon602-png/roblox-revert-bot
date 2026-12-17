@@ -2247,7 +2247,7 @@ async function renderDiagnostics() {
     return (value / (1024 * 1024)).toFixed(1) + ' MB';
   };
   const statusLabel = (value) => ({
-    healthy: 'Healthy', error: 'Error', stale: 'Stale', waiting: 'Waiting', disabled: 'Disabled', auth_required: 'Authentication required', degraded: 'Degraded', retrying: 'Retrying', limited: 'Limited';
+    healthy: 'Healthy', error: 'Error', stale: 'Stale', waiting: 'Waiting', disabled: 'Disabled', auth_required: 'Authentication required', degraded: 'Degraded', retrying: 'Retrying', limited: 'Limited',
   }[value] ?? value);
   const chipClass = (value) => ({
     healthy: 'good', error: 'bad', stale: 'warning', waiting: 'warning', auth_required: 'bad', degraded: 'warning', retrying: 'warning', limited: 'warning',
