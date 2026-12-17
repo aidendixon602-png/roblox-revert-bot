@@ -309,7 +309,9 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     let preview = approval.preview;
     if (approval.operation === 'add' || approval.operation === 'remove') {
       const currentPreview = await roleOperations.preview(group, approvalOwner, approval.payload);
-      const allReady = currentPreview.previewId && currentPreview.entries.length === approval.payload.users.length && currentPreview.entries.every((entry) => entry.ready);
+      const originalRole = approval.preview?.role;
+      const sameRole = originalRole && currentPreview.role && Number(originalRole.id) === Number(currentPreview.role.id) && originalRole.name === currentPreview.role.name && Number(originalRole.rank) === Number(currentPreview.role.rank);
+      const allReady = sameRole && currentPreview.previewId && currentPreview.entries.length === approval.payload.users.length && currentPreview.entries.every((entry) => entry.ready);
       if (!allReady) {
         store.updateApproval(id, { status: 'stale', preview: currentPreview });
         throw new HttpError(409, 'One or more members or role details changed. The request is stale and must be submitted again.', { preview: currentPreview });
@@ -320,7 +322,8 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
       if (!group.apiKey) throw new HttpError(409, 'The Open Cloud API key is no longer configured');
       const api = new GroupApi(group);
       const role = (await api.getRoles()).find((item) => item.id === Number(approval.payload.roleId));
-      if (!role || role.rank <= 1 || role.rank >= 255) {
+      const originalRole = approval.preview?.role;
+      if (!role || role.rank <= 1 || role.rank >= 255 || !originalRole || originalRole.name !== role.name || Number(originalRole.rank) !== Number(role.rank)) {
         store.updateApproval(id, { status: 'stale' });
         throw new HttpError(409, 'The selected role changed or is no longer assignable. Submit a new request.');
       }
@@ -446,6 +449,10 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     const approval = store.getApproval(id);
     if (!approval) throw new HttpError(404, 'Approval request not found');
     if (approval.status !== 'pending') throw new HttpError(409, 'This approval request is no longer pending');
+    if (Date.parse(approval.expires_at) <= Date.now()) {
+      store.updateApproval(id, { status: 'expired', decidedAt: new Date().toISOString() });
+      throw new HttpError(409, 'This approval request has expired');
+    }
     if (approval.requester_id === ctx.session.user.id) throw new HttpError(403, 'A different administrator must review this request');
     const body = await readJsonBody(ctx.req);
     const note = String(body.note ?? '').trim();
@@ -467,6 +474,10 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     if (!approval) throw new HttpError(404, 'Approval request not found');
     if (approval.requester_id !== ctx.session.user.id) throw new HttpError(403, 'Only the requester can cancel this request');
     if (approval.status !== 'pending') throw new HttpError(409, 'This approval request is no longer pending');
+    if (Date.parse(approval.expires_at) <= Date.now()) {
+      store.updateApproval(id, { status: 'expired', decidedAt: new Date().toISOString() });
+      throw new HttpError(409, 'This approval request has expired');
+    }
     const updated = store.updateApproval(id, { status: 'cancelled', decidedAt: new Date().toISOString() });
     store.recordAccessEvent({ actorId: ctx.session.user.id, actorUsername: ctx.session.user.username, action: 'approval.cancelled', targetId: id });
     sendJson(ctx.res, 200, { approval: updated });
