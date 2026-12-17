@@ -37,6 +37,7 @@ run yourself.
 | **Recovery queue** | Members removed during a raid are tracked so you can put them back. |
 | **Group snapshots** | Captures member-sync history, labels incomplete syncs, and compares added, removed, and changed visible role assignments. |
 | **Diagnostics** | Reports monitor health, per-group connection status, database integrity, cache counts, and credential-encryption configuration. |
+| **Database backups** | Creates consistent SQLite snapshots, verifies integrity, and applies configurable local retention. |
 | **Multi-user access control** | Separate Owner, Administrator, Moderator, and Auditor accounts with server-enforced permissions and an access history. |
 | **Incident Center** | Correlates repeated detections into persistent incidents with timelines, responder notes, and resolution states. |
 | **Staff activity** | Audit-backed summaries of staff actions, rank changes, removals, flagged events, and reverts. |
@@ -225,7 +226,7 @@ Bulk additive role changes, bulk set-rank, and bulk kicks must be submitted to t
 
 ## Platform expansion plan
 
-The remaining staged plan, including additive snapshot restoration, richer multi-role member profiles, scoped API tokens, automated backups, and a Discord companion, is maintained in [docs/PLATFORM_EXPANSION.md](docs/PLATFORM_EXPANSION.md). Features not shown in the current dashboard should be treated as planned, not available.
+The remaining staged plan, including additive snapshot restoration, richer multi-role member profiles, scoped API tokens, scheduled backups and restoration, and a Discord companion, is maintained in [docs/PLATFORM_EXPANSION.md](docs/PLATFORM_EXPANSION.md). Features not shown in the current dashboard should be treated as planned, not available.
 
 ## Configuration
 
