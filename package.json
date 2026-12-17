@@ -14,7 +14,8 @@
     "demo": "node scripts/demo.js",
     "update:check": "node scripts/update.js check",
     "update:install": "node scripts/update.js install",
-    "update:rollback": "node scripts/update.js rollback"
+    "update:rollback": "node scripts/update.js rollback",
+    "account:reset-password": "node scripts/reset-password.js"
   },
   "keywords": [
     "roblox",

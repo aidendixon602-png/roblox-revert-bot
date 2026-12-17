@@ -223,6 +223,18 @@ Permissions are checked by the server on every request. Hiding a dashboard contr
 
 Every account should use its own login. Do not share the Owner credentials.
 
+### Recovering dashboard access
+
+If `ADMIN_PASSWORD` is set, it overrides the Owner password in the database at every startup. Change that environment value (and `ADMIN_USER` if needed), then restart the bot to recover access. For Docker, update `.env` and run `docker compose up -d`.
+
+If `ADMIN_PASSWORD` is not set, stop the bot and reset the account from the app host. The command asks for the new password without echoing it and requires at least 12 characters:
+
+```bash
+npm run account:reset-password -- <current-username>
+```
+
+The reset re-enables the selected account and records the local-console reset in access history. Restart the bot afterward. Keep the database backup safe; do not delete the database volume as a password recovery method.
+
 ## Incident Center and staff activity
 
 Security findings are correlated into persistent incidents. Repeated findings for the same actor or target update the active incident instead of creating an unrelated entry each time. The Incident Center records severity, status, actor/target IDs, first and last seen times, detection events, responder notes, and resolution summaries.
