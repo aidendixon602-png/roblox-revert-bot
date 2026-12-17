@@ -50,11 +50,11 @@ export class IncidentRecovery {
         return e.actorId === s.actorId && Number.isFinite(actualTime) && actualTime >= s.from && actualTime <= s.to;
       });
       // Persist only the matched entries. They are read-only history, not actions to execute.
-      this.store.archiveIncidentActions(group.id, s.entries);
+      const newlyArchivedCount = this.store.archiveIncidentActions(group.id, s.entries);
       s.cursor = page.next;
       s.preview = null;
       s.expires = Date.now() + TTL;
-      return { entries: s.entries.map((e, index) => ({ index, targetId: e.targetId, targetName: e.targetName, actorId: e.actorId, actionType: e.actionType, description: e.description, details: e.raw?.description ?? null, createdAt: e.createdAt, processed: s.processed.has(`${e.targetId}`) })), hasNext: Boolean(s.cursor) };
+      return { entries: s.entries.map((e, index) => ({ index, targetId: e.targetId, targetName: e.targetName, actorId: e.actorId, actionType: e.actionType, description: e.description, details: e.raw?.description ?? null, createdAt: e.createdAt, processed: s.processed.has(`${e.targetId}`) })), fetchedCount: s.entries.length, newlyArchivedCount, hasNext: Boolean(s.cursor) };
     } finally { s.busy = false; }
   }
   async next(group, owner, token) {
