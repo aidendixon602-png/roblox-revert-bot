@@ -257,6 +257,7 @@ const ROUTES = {
   audit: { title: 'Audit log', sub: 'Every group action, revertible in one click', render: renderAudit },
   incident: { title: 'Raid recovery', sub: 'Review historical actions and restore roles in small batches', render: renderIncident },
   members: { title: 'Members', sub: 'Search, filter and act on group members', render: renderMembers },
+  staff: { title: 'Staff activity', sub: 'Review staff actions and audit-backed activity patterns', render: renderStaffActivity },
   ranking: { title: 'Ranking', sub: 'Bulk rank and kick tools', render: renderRanking },
   alerts: { title: 'Alerts', sub: 'Raid and abuse detections', render: renderAlerts },
   protection: { title: 'Protection', sub: 'Detection thresholds and automation', render: renderProtection },
@@ -1570,6 +1571,48 @@ async function renderSettings() {
       toast(err.message, 'error');
     }
   });
+}
+
+// ---------------------------------------------------------------------------
+// Staff activity
+// ---------------------------------------------------------------------------
+async function renderStaffActivity() {
+  if (!state.groupId) return needGroup();
+  const view = $('#view');
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading staff activity…</div>';
+  const days = Number(new URLSearchParams(location.hash.split('?')[1] ?? '').get('days')) || 30;
+  const data = await api('/api/groups/' + state.groupId + '/staff-activity?days=' + days);
+  view.innerHTML = `
+    <div class="row-between" style="margin-bottom:14px;flex-wrap:wrap">
+      <p class="muted small">Activity is calculated from recorded Roblox audit entries. High activity alone is not evidence of abuse.</p>
+      <select id="staff-days"><option value="7" ${days===7?'selected':''}>Last 7 days</option><option value="30" ${days===30?'selected':''}>Last 30 days</option><option value="90" ${days===90?'selected':''}>Last 90 days</option><option value="365" ${days===365?'selected':''}>Last year</option></select>
+    </div>
+    <div class="grid grid-4">
+      ${statCard('Staff accounts', data.staff.length, 'with recorded activity')}
+      ${statCard('Total actions', data.totals.actions, 'recorded in window')}
+      ${statCard('Rank changes', data.totals.rankChanges, 'promotions and demotions')}
+      ${statCard('Flagged actions', data.totals.flagged, 'matched a protection finding', data.totals.flagged ? 'bad' : '')}
+    </div>
+    <div class="card" style="margin-top:16px">
+      <h3>Staff activity</h3>
+      <div class="table-wrap" style="margin-top:12px">
+        <table><thead><tr><th>Actor</th><th>Total actions</th><th>Rank changes</th><th>Removals</th><th>Flagged</th><th>Reverted</th><th>Last action</th><th></th></tr></thead>
+        <tbody>${data.staff.length ? data.staff.map((row) => `
+          <tr>
+            <td><strong>${esc(row.actor_name ?? 'Unknown actor')}</strong><div class="muted small">User ID ${esc(row.actor_id)}</div></td>
+            <td>${esc(row.total_actions)}</td><td>${esc(row.rank_changes)}</td><td>${esc(row.removals)}</td>
+            <td><span class="chip ${row.flagged_actions ? 'warning' : ''}">${esc(row.flagged_actions)}</span></td>
+            <td>${esc(row.reverted_actions)}</td><td class="small muted">${timeAgo(row.last_action_at)}</td>
+            <td><button class="btn btn-sm staff-audit" data-id="${row.actor_id}">View audit</button></td>
+          </tr>`).join('') : '<tr><td colspan="8"><div class="empty">No staff actions found in this period.</div></td></tr>'}</tbody>
+        </table>
+      </div>
+    </div>
+  `;
+  $('#staff-days').addEventListener('change', (event) => { location.hash = '#/staff?days=' + event.target.value; });
+  $('.staff-audit').forEach((button) => button.addEventListener('click', () => {
+    location.hash = '#/audit?actorId=' + button.dataset.id;
+  }));
 }
 
 // ---------------------------------------------------------------------------
