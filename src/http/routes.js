@@ -27,7 +27,7 @@ import { RoleOperations } from '../roleOperations.js';
 
 const RANK_ACTIONS = ['ChangeRank', 'RemoveMember', 'BanMember', 'AcceptJoinRequest', 'DeclineJoinRequest', 'JoinGroup', 'LeaveGroup', 'BanMember', 'UnbanMember'];
 
-export function buildRoutes({ store, monitor, joinGate, config }) {
+export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, config }) {
   const r = new Router();
   const reverter = new RevertEngine({ store, logger });
   const incident = new IncidentRecovery(store);
@@ -1189,7 +1189,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
 
   // ---- database backups ----
   r.get('/api/backups', authenticated, ownerOnly, async (ctx) => {
-    sendJson(ctx.res, 200, { backups: store.listBackups() });
+    sendJson(ctx.res, 200, { backups: store.listBackups(), schedule: backupScheduler?.status?.() ?? null });
   });
 
   r.post('/api/backups', authenticated, ownerOnly, csrfGuard, async (ctx) => {
@@ -1245,6 +1245,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
         configured: Boolean(process.env.CREDENTIAL_ENCRYPTION_KEY),
         algorithm: 'AES-256-GCM',
       },
+      backupScheduler: backupScheduler?.status?.() ?? null,
       groups,
     });
   });
