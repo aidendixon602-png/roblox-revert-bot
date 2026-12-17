@@ -35,6 +35,7 @@ run yourself.
 | **Re-ranking** | Single-member ranking is immediate. Bulk set-rank requests go through a second-administrator approval; bulk kicks use the same queue. |
 | **Protection policy** | Per-group thresholds, trusted actors, watch list, dry-run mode, auto-revert on/off. |
 | **Recovery queue** | Members removed during a raid are tracked so you can put them back. |
+| **Group snapshots** | Captures member-sync history, labels incomplete syncs, and compares added, removed, and changed visible role assignments. |
 | **Multi-user access control** | Separate Owner, Administrator, Moderator, and Auditor accounts with server-enforced permissions and an access history. |
 | **Incident Center** | Correlates repeated detections into persistent incidents with timelines, responder notes, and resolution states. |
 | **Staff activity** | Audit-backed summaries of staff actions, rank changes, removals, flagged events, and reverts. |
@@ -223,7 +224,7 @@ Bulk additive role changes, bulk set-rank, and bulk kicks must be submitted to t
 
 ## Platform expansion plan
 
-The remaining staged plan, including group snapshots, richer multi-role member profiles, scoped API tokens, automated backups, diagnostics, and a Discord companion, is maintained in [docs/PLATFORM_EXPANSION.md](docs/PLATFORM_EXPANSION.md). Features not shown in the current dashboard should be treated as planned, not available.
+The remaining staged plan, including additive snapshot restoration, richer multi-role member profiles, scoped API tokens, automated backups, diagnostics, and a Discord companion, is maintained in [docs/PLATFORM_EXPANSION.md](docs/PLATFORM_EXPANSION.md). Features not shown in the current dashboard should be treated as planned, not available.
 
 ## Configuration
 
