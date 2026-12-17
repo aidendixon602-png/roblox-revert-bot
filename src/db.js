@@ -96,7 +96,6 @@ CREATE TABLE IF NOT EXISTS actions (
 );
 CREATE INDEX IF NOT EXISTS actions_group_created ON actions (group_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS actions_group_type ON actions (group_id, action_type, created_at DESC);
-CREATE UNIQUE INDEX IF NOT EXISTS actions_group_fingerprint ON actions (group_id, fingerprint) WHERE fingerprint IS NOT NULL;
 
 CREATE TABLE IF NOT EXISTS audit_sync_state (
   group_id INTEGER NOT NULL,
@@ -351,7 +350,7 @@ export class Store {
     this.ensureColumn('groups', 'last_log_at', 'TEXT');
     this.ensureColumn('actions', 'fingerprint', 'TEXT');
     this.backfillActionFingerprints();
-    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS actions_group_fingerprint ON actions (group_id, fingerprint) WHERE fingerprint IS NOT NULL');
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS actions_group_fingerprint ON actions (group_id, fingerprint)');
     const restartNote = 'The process restarted while this approval was executing. Verify live Roblox state before attempting any further action.';
     this.db.prepare("UPDATE approvals SET status = 'unknown', decision_note = COALESCE(decision_note, ?), result = COALESCE(result, ?), updated_at = ?, decided_at = ? WHERE status = 'processing'")
       .run(restartNote, JSON.stringify({ status: 'unknown', verificationRequired: true, message: restartNote }), nowIso(), nowIso());
