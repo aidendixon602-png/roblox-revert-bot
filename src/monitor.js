@@ -60,7 +60,7 @@ export class Monitor {
       logger.debug(`Group ${group.id}: skipping poll (no API key or cookie configured)`);
       return;
     }
-    const api = new GroupApi(group);
+    const api = new GroupApi(group, { store: this.store });
     const policy = group.policy;
 
     // Rank-based detection and remediation require current role data. A failed
@@ -79,7 +79,7 @@ export class Monitor {
     const rolesById = rolesByRankMap(roles);
 
     // Keep a fallback poll on the cookie consistently, including filtered pages.
-    const auditApi = usedPublicFallback ? new GroupApi({ ...group, apiKey: null }) : api;
+    const auditApi = usedPublicFallback ? new GroupApi({ ...group, apiKey: null }, { store: this.store }) : api;
     let page;
     try {
       page = await auditApi.fetchAuditLog({ limit: 100, sortOrder: 'Desc' });
