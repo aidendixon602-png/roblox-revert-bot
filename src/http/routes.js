@@ -27,7 +27,7 @@ import { RoleOperations } from '../roleOperations.js';
 
 const RANK_ACTIONS = ['ChangeRank', 'RemoveMember', 'BanMember', 'AcceptJoinRequest', 'DeclineJoinRequest', 'JoinGroup', 'LeaveGroup', 'BanMember', 'UnbanMember'];
 
-export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, config }) {
+export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, updateChecker = null, config }) {
   const r = new Router();
   const reverter = new RevertEngine({ store, logger });
   const incident = new IncidentRecovery(store);
@@ -233,6 +233,7 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
         lastPolledAt: group.lastPolledAt,
         lastError: group.lastError,
         connection: monitor.getConnectionStatus(group.id),
+        
         memberCount: store.countMembers(group.id),
         actions24h: store.countActionsSince(group.id, since),
         openAlerts: alerts.length,
@@ -248,6 +249,7 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
         intervalSeconds: Math.round(monitor.pollIntervalMs / 1000),
         alertsSinceStart: monitor.alertsSinceStart,
       },
+      updates: updateChecker?.status?.() ?? null,
     });
   });
 
