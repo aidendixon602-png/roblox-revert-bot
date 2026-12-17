@@ -338,3 +338,26 @@ test('snapshot comparison detects role metadata changes even when role ID is unc
   assert.equal(result.changed[0].before.roleName, 'Member');
   assert.equal(result.changed[0].after.roleName, 'Senior Member');
 });
+
+
+test('member profile returns visible multi-role assignments and marks omitted roles', async () => {
+  const members = await (await api('/api/groups/555/members')).json();
+  const userId = members.members[0].userId;
+  const full = await api('/api/groups/555/members/' + userId + '/roles');
+  assert.equal(full.status, 200);
+  const fullData = await full.json();
+  assert.equal(fullData.userId, userId);
+  assert.equal(fullData.rolesListReturned, true);
+  assert.ok(Array.isArray(fullData.roles));
+
+  mockRoblox.state.omitMembershipRoles = true;
+  try {
+    const omitted = await api('/api/groups/555/members/' + userId + '/roles');
+    assert.equal(omitted.status, 200);
+    const omittedData = await omitted.json();
+    assert.equal(omittedData.rolesListReturned, false);
+    assert.ok(Array.isArray(omittedData.roles));
+  } finally {
+    mockRoblox.state.omitMembershipRoles = false;
+  }
+});
