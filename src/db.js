@@ -20,7 +20,24 @@ CREATE TABLE IF NOT EXISTS groups (
   icon_url TEXT,
   api_key TEXT,
   cookie TEXT,
+  oauth_access_token TEXT,
+  oauth_refresh_token TEXT,
+  oauth_access_expires_at TEXT,
   webhook_url TEXT,
+  auth_status TEXT NOT NULL DEFAULT 'unknown',
+  auth_detail TEXT,
+  api_key_status TEXT NOT NULL DEFAULT 'unknown',
+  cookie_status TEXT NOT NULL DEFAULT 'unknown',
+  oauth_status TEXT NOT NULL DEFAULT 'not_configured',
+  connection_status TEXT NOT NULL DEFAULT 'unknown',
+  connection_detail TEXT,
+  last_auth_checked_at TEXT,
+  last_successful_audit_at TEXT,
+  last_sync_status TEXT NOT NULL DEFAULT 'never',
+  last_sync_detail TEXT,
+  poll_failure_count INTEGER NOT NULL DEFAULT 0,
+  next_poll_at TEXT,
+  last_log_at TEXT,
   enabled INTEGER NOT NULL DEFAULT 1,
   policy TEXT NOT NULL DEFAULT '{}',
   last_polled_at TEXT,
@@ -74,10 +91,25 @@ CREATE TABLE IF NOT EXISTS actions (
   flag_reason TEXT,
   revert_status TEXT,
   raw TEXT,
+  fingerprint TEXT,
   UNIQUE (group_id, action_type, actor_id, target_id, created_at)
 );
 CREATE INDEX IF NOT EXISTS actions_group_created ON actions (group_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS actions_group_type ON actions (group_id, action_type, created_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS actions_group_fingerprint ON actions (group_id, fingerprint) WHERE fingerprint IS NOT NULL;
+
+CREATE TABLE IF NOT EXISTS audit_sync_state (
+  group_id INTEGER NOT NULL,
+  stream TEXT NOT NULL,
+  backfill_cursor TEXT,
+  last_success_at TEXT,
+  last_imported_at TEXT,
+  last_page_count INTEGER NOT NULL DEFAULT 0,
+  status TEXT NOT NULL DEFAULT 'unknown',
+  detail TEXT,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (group_id, stream)
+);
 
 -- Read-only archive of fetched historical pages. Kept separate from actions so
 -- importing history cannot trigger the live monitor or automatic reverts.
@@ -300,10 +332,53 @@ export class Store {
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA);
+    this.ensureColumn('groups', 'oauth_access_token', 'TEXT');
+    this.ensureColumn('groups', 'oauth_refresh_token', 'TEXT');
+    this.ensureColumn('groups', 'oauth_access_expires_at', 'TEXT');
+    this.ensureColumn('groups', 'auth_status', "TEXT NOT NULL DEFAULT 'unknown'");
+    this.ensureColumn('groups', 'auth_detail', 'TEXT');
+    this.ensureColumn('groups', 'api_key_status', "TEXT NOT NULL DEFAULT 'unknown'");
+    this.ensureColumn('groups', 'cookie_status', "TEXT NOT NULL DEFAULT 'unknown'");
+    this.ensureColumn('groups', 'oauth_status', "TEXT NOT NULL DEFAULT 'not_configured'");
+    this.ensureColumn('groups', 'connection_status', "TEXT NOT NULL DEFAULT 'unknown'");
+    this.ensureColumn('groups', 'connection_detail', 'TEXT');
+    this.ensureColumn('groups', 'last_auth_checked_at', 'TEXT');
+    this.ensureColumn('groups', 'last_successful_audit_at', 'TEXT');
+    this.ensureColumn('groups', 'last_sync_status', "TEXT NOT NULL DEFAULT 'never'");
+    this.ensureColumn('groups', 'last_sync_detail', 'TEXT');
+    this.ensureColumn('groups', 'poll_failure_count', 'INTEGER NOT NULL DEFAULT 0');
+    this.ensureColumn('groups', 'next_poll_at', 'TEXT');
+    this.ensureColumn('groups', 'last_log_at', 'TEXT');
+    this.ensureColumn('actions', 'fingerprint', 'TEXT');
+    this.backfillActionFingerprints();
+    this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS actions_group_fingerprint ON actions (group_id, fingerprint) WHERE fingerprint IS NOT NULL');
     const restartNote = 'The process restarted while this approval was executing. Verify live Roblox state before attempting any further action.';
     this.db.prepare("UPDATE approvals SET status = 'unknown', decision_note = COALESCE(decision_note, ?), result = COALESCE(result, ?), updated_at = ?, decided_at = ? WHERE status = 'processing'")
       .run(restartNote, JSON.stringify({ status: 'unknown', verificationRequired: true, message: restartNote }), nowIso(), nowIso());
     if (hasCredentialEncryptionKey()) this.migrateCredentialStorage();
+  }
+
+  ensureColumn(table, column, definition) {
+    const existing = this.db.prepare('PRAGMA table_info(' + table + ')').all();
+    if (!existing.some((row) => row.name === column)) {
+      this.db.exec('ALTER TABLE ' + table + ' ADD COLUMN ' + column + ' ' + definition);
+    }
+  }
+
+  backfillActionFingerprints() {
+    const rows = this.db.prepare('SELECT id, raw, action_type, actor_id, target_id, created_at, description FROM actions WHERE fingerprint IS NULL').all();
+    const update = this.db.prepare('UPDATE actions SET fingerprint = ? WHERE id = ?');
+    for (const row of rows) {
+      const raw = safeJsonParse(row.raw, null);
+      const source = raw ?? {
+        actionType: row.action_type,
+        actorId: row.actor_id,
+        targetId: row.target_id,
+        createdAt: row.created_at,
+        description: row.description,
+      };
+      update.run(createHash('sha256').update(stableStringify(source)).digest('hex'), row.id);
+    }
   }
 
   // ---------- dashboard accounts and access history ----------
@@ -781,8 +856,8 @@ export class Store {
     if (!existing) {
       this.db
         .prepare(
-          `INSERT INTO groups (id, name, icon_url, api_key, cookie, webhook_url, enabled, policy, created_at, updated_at)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          `INSERT INTO groups (id, name, icon_url, api_key, cookie, oauth_access_token, oauth_refresh_token, oauth_access_expires_at, webhook_url, enabled, policy, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
         )
         .run(
           Number(group.id),
@@ -790,6 +865,9 @@ export class Store {
           group.iconUrl ?? null,
           encryptSecret(group.apiKey ?? null),
           encryptSecret(group.cookie ?? null),
+          encryptSecret(group.oauthAccessToken ?? null),
+          encryptSecret(group.oauthRefreshToken ?? null),
+          group.oauthAccessExpiresAt ?? null,
           group.webhookUrl ?? null,
           group.enabled === false ? 0 : 1,
           JSON.stringify(policy),
@@ -799,7 +877,7 @@ export class Store {
     } else {
       this.db
         .prepare(
-          `UPDATE groups SET name = ?, icon_url = ?, api_key = ?, cookie = ?, webhook_url = ?, enabled = ?, policy = ?, updated_at = ?
+          `UPDATE groups SET name = ?, icon_url = ?, api_key = ?, cookie = ?, oauth_access_token = ?, oauth_refresh_token = ?, oauth_access_expires_at = ?, webhook_url = ?, enabled = ?, policy = ?, updated_at = ?
            WHERE id = ?`,
         )
         .run(
@@ -807,6 +885,9 @@ export class Store {
           group.iconUrl ?? existing.iconUrl ?? null,
           encryptSecret(group.apiKey !== undefined ? group.apiKey : existing.apiKey),
           encryptSecret(group.cookie !== undefined ? group.cookie : existing.cookie),
+          encryptSecret(group.oauthAccessToken !== undefined ? group.oauthAccessToken : existing.oauthAccessToken),
+          encryptSecret(group.oauthRefreshToken !== undefined ? group.oauthRefreshToken : existing.oauthRefreshToken),
+          group.oauthAccessExpiresAt !== undefined ? group.oauthAccessExpiresAt : existing.oauthAccessExpiresAt,
           group.webhookUrl !== undefined ? group.webhookUrl : existing.webhookUrl,
           group.enabled === undefined ? (existing.enabled ? 1 : 0) : group.enabled ? 1 : 0,
           JSON.stringify(policy),
@@ -817,30 +898,87 @@ export class Store {
     return this.getGroup(group.id);
   }
 
-  updateGroupState(id, { lastPolledAt, lastError, name, iconUrl }) {
+  updateGroupState(id, patch = {}) {
+    const columns = {
+      lastPolledAt: 'last_polled_at',
+      lastError: 'last_error',
+      name: 'name',
+      iconUrl: 'icon_url',
+      authStatus: 'auth_status',
+      authDetail: 'auth_detail',
+      apiKeyStatus: 'api_key_status',
+      cookieStatus: 'cookie_status',
+      oauthStatus: 'oauth_status',
+      connectionStatus: 'connection_status',
+      connectionDetail: 'connection_detail',
+      lastAuthCheckedAt: 'last_auth_checked_at',
+      lastSuccessfulAuditAt: 'last_successful_audit_at',
+      lastSyncStatus: 'last_sync_status',
+      lastSyncDetail: 'last_sync_detail',
+      pollFailureCount: 'poll_failure_count',
+      nextPollAt: 'next_poll_at',
+      lastLogAt: 'last_log_at',
+    };
     const parts = [];
     const args = [];
-    if (lastPolledAt !== undefined) {
-      parts.push('last_polled_at = ?');
-      args.push(lastPolledAt);
-    }
-    if (lastError !== undefined) {
-      parts.push('last_error = ?');
-      args.push(lastError);
-    }
-    if (name !== undefined) {
-      parts.push('name = ?');
-      args.push(name);
-    }
-    if (iconUrl !== undefined) {
-      parts.push('icon_url = ?');
-      args.push(iconUrl);
+    for (const [key, column] of Object.entries(columns)) {
+      if (patch[key] !== undefined) {
+        parts.push(column + ' = ?');
+        args.push(patch[key]);
+      }
     }
     if (!parts.length) return;
     args.push(Number(id));
-    this.db.prepare(`UPDATE groups SET ${parts.join(', ')} WHERE id = ?`).run(...args);
+    this.db.prepare('UPDATE groups SET ' + parts.join(', ') + ' WHERE id = ?').run(...args);
   }
 
+  getAuditSyncState(groupId, stream) {
+    return this.db.prepare('SELECT * FROM audit_sync_state WHERE group_id = ? AND stream = ?')
+      .get(Number(groupId), String(stream)) ?? null;
+  }
+
+  saveAuditSyncState(groupId, stream, patch = {}) {
+    const current = this.getAuditSyncState(groupId, stream) ?? {};
+    const ts = nowIso();
+    const next = {
+      backfillCursor: patch.backfillCursor !== undefined ? patch.backfillCursor : current.backfill_cursor ?? null,
+      lastSuccessAt: patch.lastSuccessAt !== undefined ? patch.lastSuccessAt : current.last_success_at ?? null,
+      lastImportedAt: patch.lastImportedAt !== undefined ? patch.lastImportedAt : current.last_imported_at ?? null,
+      lastPageCount: patch.lastPageCount !== undefined ? patch.lastPageCount : current.last_page_count ?? 0,
+      status: patch.status !== undefined ? patch.status : current.status ?? 'unknown',
+      detail: patch.detail !== undefined ? patch.detail : current.detail ?? null,
+    };
+    this.db.prepare(
+      `INSERT INTO audit_sync_state (group_id, stream, backfill_cursor, last_success_at, last_imported_at, last_page_count, status, detail, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+       ON CONFLICT(group_id, stream) DO UPDATE SET
+         backfill_cursor = excluded.backfill_cursor,
+         last_success_at = excluded.last_success_at,
+         last_imported_at = excluded.last_imported_at,
+         last_page_count = excluded.last_page_count,
+         status = excluded.status,
+         detail = excluded.detail,
+         updated_at = excluded.updated_at`,
+    ).run(Number(groupId), String(stream), next.backfillCursor, next.lastSuccessAt, next.lastImportedAt, next.lastPageCount, next.status, next.detail, ts);
+    return this.getAuditSyncState(groupId, stream);
+  }
+
+  insertActionsBatch(groupId, actions) {
+    const db = this.db;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const inserted = [];
+      for (const action of actions) {
+        const id = this.insertAction(groupId, action);
+        if (id !== null) inserted.push({ ...action, id, row: this.getAction(id) });
+      }
+      db.exec('COMMIT');
+      return inserted;
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
   deleteGroup(id) {
     const numeric = Number(id);
     this.db.prepare('DELETE FROM groups WHERE id = ?').run(numeric);
@@ -962,30 +1100,41 @@ export class Store {
   /** Returns the inserted row id, or null when the row already existed. */
   insertAction(groupId, action) {
     try {
-      const result = this.db
-        .prepare(
-          `INSERT INTO actions (group_id, action_type, actor_id, actor_name, target_id, target_name,
-             old_role_id, old_role_name, new_role_id, new_role_name, description, created_at, fetched_at,
-             source, raw)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          Number(groupId),
-          action.actionType,
-          action.actorId ?? null,
-          action.actorName ?? null,
-          action.targetId ?? null,
-          action.targetName ?? null,
-          action.oldRoleId ?? null,
-          action.oldRoleName ?? null,
-          action.newRoleId ?? null,
-          action.newRoleName ?? null,
-          action.description ?? null,
-          action.createdAt,
-          nowIso(),
-          action.source ?? 'audit-log',
-          action.raw ? JSON.stringify(action.raw) : null,
-        );
+      const raw = action.raw ?? {
+        actionType: action.actionType,
+        actorId: action.actorId ?? null,
+        targetId: action.targetId ?? null,
+        createdAt: action.createdAt,
+        description: action.description ?? null,
+        oldRoleId: action.oldRoleId ?? null,
+        newRoleId: action.newRoleId ?? null,
+      };
+      const fingerprint = createHash('sha256').update(stableStringify(raw)).digest('hex');
+      const result = this.db.prepare(
+        `INSERT INTO actions (group_id, action_type, actor_id, actor_name, target_id, target_name,
+           old_role_id, old_role_name, new_role_id, new_role_name, description, created_at, fetched_at,
+           source, raw, fingerprint)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT(group_id, fingerprint) DO NOTHING`,
+      ).run(
+        Number(groupId),
+        action.actionType,
+        action.actorId ?? null,
+        action.actorName ?? null,
+        action.targetId ?? null,
+        action.targetName ?? null,
+        action.oldRoleId ?? null,
+        action.oldRoleName ?? null,
+        action.newRoleId ?? null,
+        action.newRoleName ?? null,
+        action.description ?? null,
+        action.createdAt,
+        nowIso(),
+        action.source ?? 'audit-log',
+        action.raw ? JSON.stringify(action.raw) : null,
+        fingerprint,
+      );
+      if (Number(result.changes) === 0) return null;
       return Number(result.lastInsertRowid);
     } catch (err) {
       if (String(err.message).includes('UNIQUE')) return null;
@@ -1233,7 +1382,24 @@ function hydrateGroup(row) {
     iconUrl: row.icon_url,
     apiKey: decryptSecret(row.api_key),
     cookie: decryptSecret(row.cookie),
+    oauthAccessToken: decryptSecret(row.oauth_access_token),
+    oauthRefreshToken: decryptSecret(row.oauth_refresh_token),
+    oauthAccessExpiresAt: row.oauth_access_expires_at,
     webhookUrl: row.webhook_url,
+    authStatus: row.auth_status ?? 'unknown',
+    authDetail: row.auth_detail ?? null,
+    apiKeyStatus: row.api_key_status ?? 'unknown',
+    cookieStatus: row.cookie_status ?? 'unknown',
+    oauthStatus: row.oauth_status ?? 'not_configured',
+    connectionStatus: row.connection_status ?? 'unknown',
+    connectionDetail: row.connection_detail ?? null,
+    lastAuthCheckedAt: row.last_auth_checked_at ?? null,
+    lastSuccessfulAuditAt: row.last_successful_audit_at ?? null,
+    lastSyncStatus: row.last_sync_status ?? 'never',
+    lastSyncDetail: row.last_sync_detail ?? null,
+    pollFailureCount: Number(row.poll_failure_count ?? 0),
+    nextPollAt: row.next_poll_at ?? null,
+    lastLogAt: row.last_log_at ?? null,
     enabled: Boolean(row.enabled),
     policy: { ...DEFAULT_POLICY, ...(safeJsonParse(row.policy, {}) ?? {}) },
     lastPolledAt: row.last_polled_at,
@@ -1241,6 +1407,12 @@ function hydrateGroup(row) {
     createdAt: row.created_at,
     updatedAt: row.updated_at,
   };
+}
+
+function stableStringify(value) {
+  if (value === null || typeof value !== 'object') return JSON.stringify(value);
+  if (Array.isArray(value)) return '[' + value.map(stableStringify).join(',') + ']';
+  return '{' + Object.keys(value).sort().map((key) => JSON.stringify(key) + ':' + stableStringify(value[key])).join(',') + '}';
 }
 
 export function parsePolicyJson(text) {
