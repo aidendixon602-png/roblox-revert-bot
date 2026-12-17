@@ -79,6 +79,16 @@ CREATE TABLE IF NOT EXISTS actions (
 CREATE INDEX IF NOT EXISTS actions_group_created ON actions (group_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS actions_group_type ON actions (group_id, action_type, created_at DESC);
 
+-- Fingerprints also cover nullable actor/target IDs, which SQLite UNIQUE
+-- constraints do not deduplicate when one of those values is NULL.
+CREATE TABLE IF NOT EXISTS audit_action_fingerprints (
+  group_id INTEGER NOT NULL,
+  fingerprint TEXT NOT NULL,
+  action_id INTEGER NOT NULL,
+  PRIMARY KEY (group_id, fingerprint)
+);
+
+
 -- Read-only archive of fetched historical pages. Kept separate from actions so
 -- importing history cannot trigger the live monitor or automatic reverts.
 CREATE TABLE IF NOT EXISTS incident_archive (
@@ -300,6 +310,15 @@ export class Store {
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA);
+    const existingActions = this.db.prepare('SELECT * FROM actions ORDER BY id ASC').all();
+    const saveFingerprint = this.db.prepare('INSERT OR IGNORE INTO audit_action_fingerprints (group_id, fingerprint, action_id) VALUES (?, ?, ?)');
+    for (const row of existingActions) {
+      saveFingerprint.run(row.group_id, actionFingerprint(row.group_id, {
+        actionType: row.action_type, actorId: row.actor_id, targetId: row.target_id,
+        oldRoleId: row.old_role_id, newRoleId: row.new_role_id,
+        createdAt: row.created_at, description: row.description,
+      }), row.id);
+    }
     const restartNote = 'The process restarted while this approval was executing. Verify live Roblox state before attempting any further action.';
     this.db.prepare("UPDATE approvals SET status = 'unknown', decision_note = COALESCE(decision_note, ?), result = COALESCE(result, ?), updated_at = ?, decided_at = ? WHERE status = 'processing'")
       .run(restartNote, JSON.stringify({ status: 'unknown', verificationRequired: true, message: restartNote }), nowIso(), nowIso());
@@ -961,32 +980,29 @@ export class Store {
   // ---------- actions ----------
   /** Returns the inserted row id, or null when the row already existed. */
   insertAction(groupId, action) {
+    const numericGroupId = Number(groupId);
+    const fingerprint = actionFingerprint(numericGroupId, action);
+    const existing = this.db.prepare(
+      'SELECT action_id FROM audit_action_fingerprints WHERE group_id = ? AND fingerprint = ?',
+    ).get(numericGroupId, fingerprint);
+    if (existing) return null;
     try {
-      const result = this.db
-        .prepare(
-          `INSERT INTO actions (group_id, action_type, actor_id, actor_name, target_id, target_name,
-             old_role_id, old_role_name, new_role_id, new_role_name, description, created_at, fetched_at,
-             source, raw)
-           VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-        )
-        .run(
-          Number(groupId),
-          action.actionType,
-          action.actorId ?? null,
-          action.actorName ?? null,
-          action.targetId ?? null,
-          action.targetName ?? null,
-          action.oldRoleId ?? null,
-          action.oldRoleName ?? null,
-          action.newRoleId ?? null,
-          action.newRoleName ?? null,
-          action.description ?? null,
-          action.createdAt,
-          nowIso(),
-          action.source ?? 'audit-log',
-          action.raw ? JSON.stringify(action.raw) : null,
-        );
-      return Number(result.lastInsertRowid);
+      const result = this.db.prepare(
+        `INSERT INTO actions (group_id, action_type, actor_id, actor_name, target_id, target_name,
+           old_role_id, old_role_name, new_role_id, new_role_name, description, created_at, fetched_at,
+           source, raw)
+         VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ).run(
+        numericGroupId, action.actionType, action.actorId ?? null, action.actorName ?? null,
+        action.targetId ?? null, action.targetName ?? null, action.oldRoleId ?? null,
+        action.oldRoleName ?? null, action.newRoleId ?? null, action.newRoleName ?? null,
+        action.description ?? null, action.createdAt, nowIso(), action.source ?? 'audit-log',
+        action.raw ? JSON.stringify(action.raw) : null,
+      );
+      const id = Number(result.lastInsertRowid);
+      this.db.prepare('INSERT OR IGNORE INTO audit_action_fingerprints (group_id, fingerprint, action_id) VALUES (?, ?, ?)')
+        .run(numericGroupId, fingerprint, id);
+      return id;
     } catch (err) {
       if (String(err.message).includes('UNIQUE')) return null;
       throw err;
@@ -1224,6 +1240,14 @@ export class Store {
   resolveRecovery(id, status = 'restored') {
     this.db.prepare('UPDATE recovery SET status = ?, restored_at = ? WHERE id = ?').run(status, nowIso(), Number(id));
   }
+}
+
+function actionFingerprint(groupId, action) {
+  return createHash('sha256').update(JSON.stringify([
+    Number(groupId), String(action.actionType ?? ''), action.actorId ?? null,
+    action.targetId ?? null, action.oldRoleId ?? null, action.newRoleId ?? null,
+    String(action.createdAt ?? ''), String(action.description ?? ''),
+  ])).digest('hex');
 }
 
 function hydrateGroup(row) {
