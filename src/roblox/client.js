@@ -522,8 +522,8 @@ export class GroupApi {
 
   /** Kick a member. Open Cloud has no kick endpoint yet, so a cookie is required. */
   async kick(userId) {
-    if (!this.cookie) {
-      throw new RobloxError('Kicking a member requires a .ROBLOSECURITY cookie on this group (Roblox has no Open Cloud kick API).', {
+    if (!this.canCookie) {
+      throw new RobloxError('Kicking a member requires a valid .ROBLOSECURITY cookie on this group (Roblox has no Open Cloud kick API).', {
         status: 401,
       });
     }
@@ -577,7 +577,7 @@ export class GroupApi {
     }
     if (!this.canCookie) throw new RobloxError('A valid Roblox cookie is required to list legacy join requests.', { status: 401 });
     const data = await request(`${this.base.groups}/v1/groups/${this.groupId}/join-requests?limit=100`, {
-      cookie: this.cookie,
+      cookie: this.canCookie ? this.cookie : undefined,
     });
     return (data?.data ?? []).map((jr) => ({
       id: jr.requester?.userId,
@@ -652,10 +652,26 @@ export class GroupApi {
 export const JOIN_AUDIT_TYPES = ['JoinGroup', 'LeaveGroup', 'AcceptJoinRequest'];
 
 function toAuditPage(data, authMethod = 'unknown', apiKeyRejected = false) {
+  if (!data || typeof data !== 'object' || !Array.isArray(data.data)) {
+    throw new RobloxError('Roblox returned an incomplete audit response; the page was not imported.', { status: 502, code: 'invalid_audit_page' });
+  }
+  if (data.nextPageCursor !== undefined && data.nextPageCursor !== null && typeof data.nextPageCursor !== 'string') {
+    throw new RobloxError('Roblox returned an invalid audit cursor; the page was not imported.', { status: 502, code: 'invalid_audit_cursor' });
+  }
+  const entries = data.data.map((raw) => {
+    if (!raw || typeof raw !== 'object') {
+      throw new RobloxError('Roblox returned a malformed audit entry; the page was not imported.', { status: 502, code: 'invalid_audit_entry' });
+    }
+    const created = raw.created ?? raw.Created ?? raw.createdAt;
+    if (typeof created !== 'string' || !Number.isFinite(Date.parse(created))) {
+      throw new RobloxError('Roblox returned an audit entry without a valid timestamp; the page was not imported.', { status: 502, code: 'invalid_audit_timestamp' });
+    }
+    return normalizeAuditEntry(raw);
+  });
   return {
-    entries: (data?.data ?? []).map(normalizeAuditEntry),
-    next: data?.nextPageCursor || null,
-    previous: data?.previousPageCursor || null,
+    entries,
+    next: data.nextPageCursor || null,
+    previous: data.previousPageCursor || null,
     authMethod,
     apiKeyRejected,
   };
