@@ -92,6 +92,8 @@ CREATE TABLE IF NOT EXISTS actions (
   revert_status TEXT,
   raw TEXT,
   fingerprint TEXT,
+  processed_at TEXT,
+  processing_error TEXT,
   UNIQUE (group_id, action_type, actor_id, target_id, created_at)
 );
 CREATE INDEX IF NOT EXISTS actions_group_created ON actions (group_id, created_at DESC);
@@ -349,7 +351,10 @@ export class Store {
     this.ensureColumn('groups', 'next_poll_at', 'TEXT');
     this.ensureColumn('groups', 'last_log_at', 'TEXT');
     this.ensureColumn('actions', 'fingerprint', 'TEXT');
+    this.ensureColumn('actions', 'processed_at', 'TEXT');
+    this.ensureColumn('actions', 'processing_error', 'TEXT');
     this.backfillActionFingerprints();
+    this.db.prepare('UPDATE actions SET processed_at = created_at WHERE processed_at IS NULL AND fetched_at IS NOT NULL').run();
     this.db.exec('CREATE UNIQUE INDEX IF NOT EXISTS actions_group_fingerprint ON actions (group_id, fingerprint)');
     const restartNote = 'The process restarted while this approval was executing. Verify live Roblox state before attempting any further action.';
     this.db.prepare("UPDATE approvals SET status = 'unknown', decision_note = COALESCE(decision_note, ?), result = COALESCE(result, ?), updated_at = ?, decided_at = ? WHERE status = 'processing'")
@@ -1139,6 +1144,21 @@ export class Store {
       if (String(err.message).includes('UNIQUE')) return null;
       throw err;
     }
+  }
+
+  listUnprocessedActions(groupId, limit = 500) {
+    const bounded = Math.max(1, Math.min(2000, Math.trunc(Number(limit) || 500)));
+    return this.db.prepare(
+      'SELECT * FROM actions WHERE group_id = ? AND processed_at IS NULL ORDER BY created_at ASC, id ASC LIMIT ?',
+    ).all(Number(groupId), bounded);
+  }
+
+  markActionProcessed(id) {
+    this.db.prepare('UPDATE actions SET processed_at = ?, processing_error = NULL WHERE id = ?').run(nowIso(), Number(id));
+  }
+
+  markActionProcessingError(id, error) {
+    this.db.prepare('UPDATE actions SET processing_error = ? WHERE id = ?').run(String(error).slice(0, 1000), Number(id));
   }
 
   getAction(id) {
