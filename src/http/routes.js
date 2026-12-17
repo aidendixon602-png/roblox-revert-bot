@@ -183,6 +183,105 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     });
   });
 
+  // ---- incident center ----
+  r.get('/api/incidents', authenticated, async (ctx) => {
+    const result = store.listIncidents({
+      groupId: ctx.query.get('groupId') || undefined,
+      status: ctx.query.get('status') || undefined,
+      severity: ctx.query.get('severity') || undefined,
+      actorId: ctx.query.get('actorId') || undefined,
+      targetId: ctx.query.get('targetId') || undefined,
+      limit: ctx.query.get('limit') ?? 100,
+      offset: ctx.query.get('offset') ?? 0,
+    });
+    sendJson(ctx.res, 200, {
+      ...result,
+      incidents: result.rows.map((incident) => {
+        const group = store.getGroup(incident.group_id);
+        return { ...incident, group_name: group?.name ?? null };
+      }),
+    });
+  });
+
+  r.get('/api/incidents/:id', authenticated, async (ctx) => {
+    const incidentId = Number(ctx.params.id);
+    if (!Number.isSafeInteger(incidentId) || incidentId <= 0) throw new HttpError(400, 'Invalid incident ID');
+    const incident = store.getIncident(incidentId);
+    if (!incident) throw new HttpError(404, 'Incident not found');
+    const group = store.getGroup(incident.group_id);
+    sendJson(ctx.res, 200, {
+      incident: { ...incident, group_name: group?.name ?? null },
+      events: store.listIncidentEvents(incidentId),
+    });
+  });
+
+  r.patch('/api/incidents/:id', authenticated, csrfGuard, async (ctx) => {
+    const incidentId = Number(ctx.params.id);
+    const current = store.getIncident(incidentId);
+    if (!current) throw new HttpError(404, 'Incident not found');
+    const body = await readJsonBody(ctx.req);
+    const patch = {};
+    if (body.status !== undefined) {
+      if (!['open', 'investigating', 'contained', 'resolved', 'false_positive'].includes(body.status)) throw new HttpError(400, 'Invalid incident status');
+      patch.status = body.status;
+    }
+    if (body.assignedTo !== undefined) {
+      if (body.assignedTo === null) {
+        patch.assignedTo = null;
+        patch.assignedUsername = null;
+      } else {
+        const assignee = store.getAccountForAuth(body.assignedTo);
+        if (!assignee || !assignee.active) throw new HttpError(400, 'Assignee account is unavailable');
+        patch.assignedTo = assignee.id;
+        patch.assignedUsername = assignee.username;
+      }
+    }
+    if (body.resolution !== undefined) {
+      const resolution = String(body.resolution).trim();
+      if (resolution.length > 2000) throw new HttpError(400, 'Resolution must be 2,000 characters or fewer');
+      patch.resolution = resolution || null;
+    }
+    if (!Object.keys(patch).length) throw new HttpError(400, 'No supported incident fields provided');
+    const updated = store.updateIncident(incidentId, patch);
+    store.addIncidentEvent({
+      incidentId,
+      eventType: 'status_changed',
+      actorId: ctx.session.user.id,
+      detail: 'Incident updated by ' + ctx.session.user.username + ': ' + Object.keys(patch).join(', '),
+    });
+    store.recordAccessEvent({
+      actorId: ctx.session.user.id,
+      actorUsername: ctx.session.user.username,
+      action: 'incident.updated',
+      targetId: incidentId,
+      targetUsername: null,
+      detail: 'Status: ' + (updated.status ?? current.status),
+    });
+    sendJson(ctx.res, 200, { incident: updated });
+  });
+
+  r.post('/api/incidents/:id/notes', authenticated, csrfGuard, async (ctx) => {
+    const incidentId = Number(ctx.params.id);
+    if (!store.getIncident(incidentId)) throw new HttpError(404, 'Incident not found');
+    const body = await readJsonBody(ctx.req);
+    const note = String(body.note ?? '').trim();
+    if (!note || note.length > 2000) throw new HttpError(400, 'Note must contain 1–2,000 characters');
+    store.addIncidentEvent({
+      incidentId,
+      eventType: 'note',
+      actorId: ctx.session.user.id,
+      detail: ctx.session.user.username + ': ' + note,
+    });
+    store.recordAccessEvent({
+      actorId: ctx.session.user.id,
+      actorUsername: ctx.session.user.username,
+      action: 'incident.note_added',
+      targetId: incidentId,
+      detail: note.slice(0, 240),
+    });
+    sendJson(ctx.res, 201, { ok: true, events: store.listIncidentEvents(incidentId) });
+  });
+
   // ---- groups ----
   r.get('/api/groups', authenticated, async (ctx) => {
     sendJson(
