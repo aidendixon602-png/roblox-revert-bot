@@ -247,3 +247,27 @@ test('owner can create accounts and role permissions are enforced server-side', 
   assert.ok(events.data.events.some((event) => event.action === 'account.created'));
   assert.ok(events.data.events.some((event) => event.action === 'account.deactivated'));
 });
+
+
+test('Owner can create integrity-checked database backups', async () => {
+  const ownerCookie = await loginCookie();
+  const deniedLogin = await fetch(`${base}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'tester', password: 'test-password-123' }),
+  });
+  assert.equal(deniedLogin.status, 200);
+  const create = await call('/api/backups', {
+    method: 'POST',
+    body: { retention: 5 },
+    cookie: ownerCookie,
+  });
+  assert.equal(create.res.status, 201);
+  assert.equal(create.data.backup.integrity, 'ok');
+  assert.ok(create.data.backup.name.endsWith('.db'));
+  assert.ok(fs.existsSync(path.join(tmpDir, 'backups', create.data.backup.name)));
+
+  const listed = await call('/api/backups', { cookie: ownerCookie });
+  assert.equal(listed.res.status, 200);
+  assert.ok(listed.data.backups.some((backup) => backup.name === create.data.backup.name));
+});
