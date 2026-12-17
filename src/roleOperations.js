@@ -66,7 +66,7 @@ export class RoleOperations {
     this.prune();
     const plan = this.plans.get(body.previewId);
     if (!plan || plan.owner !== owner || plan.groupId !== group.id || body.confirmation !== 'APPLY') throw new HttpError(400, 'Preview expired, invalid, or confirmation missing');
-    if (plan.entries.length > 1 && group.policy.requireApprovalForBulkRoles !== false && !approved) {
+    if (plan.entries.length > 1 && !approved) {
       throw new HttpError(403, 'Bulk role changes require a second administrator approval. Submit the operation to the approval queue.');
     }
     this.plans.delete(body.previewId); // consume before any asynchronous work
