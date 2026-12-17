@@ -75,6 +75,70 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     sendJson(ctx.res, 200, { ok: true });
   });
 
+  // ---- scoped bot API token administration ----
+  r.get('/api/admin/api-tokens', authenticated, ownerOnly, async (ctx) => {
+    sendJson(ctx.res, 200, { tokens: store.listApiTokens() });
+  });
+
+  r.post('/api/admin/api-tokens', authenticated, ownerOnly, csrfGuard, async (ctx) => {
+    const body = await readJsonBody(ctx.req);
+    const name = String(body.name ?? '').trim();
+    if (name.length < 2 || name.length > 48) throw new HttpError(400, 'Token name must be 2–48 characters');
+    if (!Array.isArray(body.groupIds) || !body.groupIds.length || body.groupIds.length > 50) {
+      throw new HttpError(400, 'Select 1–50 configured groups');
+    }
+    const groupIds = [...new Set(body.groupIds.map(Number))];
+    if (groupIds.some((id) => !Number.isSafeInteger(id) || id <= 0)) throw new HttpError(400, 'Group IDs must be positive integers');
+    const knownGroups = new Set(store.listGroups().map((group) => group.id));
+    if (groupIds.some((id) => !knownGroups.has(id))) throw new HttpError(400, 'Every allowed group must already be configured');
+    if (!Array.isArray(body.scopes) || !body.scopes.length || body.scopes.some((scope) => !['read', 'write'].includes(scope))) {
+      throw new HttpError(400, 'Choose read and/or write scopes');
+    }
+    const scopes = [...new Set(body.scopes)];
+    const expiresInDays = Number(body.expiresInDays ?? 90);
+    if (!Number.isInteger(expiresInDays) || expiresInDays < 0 || expiresInDays > 365) {
+      throw new HttpError(400, 'Expiration must be 0 (never) or 1–365 days');
+    }
+    const secret = 'rbx_' + randomToken(28);
+    const expiresAt = expiresInDays === 0 ? null : new Date(Date.now() + expiresInDays * 86_400_000).toISOString();
+    const apiToken = store.createApiToken({
+      name,
+      token: secret,
+      scopes,
+      groupIds,
+      createdBy: ctx.session.user.id,
+      createdByUsername: ctx.session.user.username,
+      expiresAt,
+    });
+    store.recordAccessEvent({
+      actorId: ctx.session.user.id,
+      actorUsername: ctx.session.user.username,
+      action: 'api_token.created',
+      targetId: apiToken.id,
+      targetUsername: apiToken.name,
+      detail: 'Groups: ' + groupIds.join(', ') + '; scopes: ' + scopes.join(', '),
+    });
+    // The secret is returned exactly once. Only its hash is retained in SQLite.
+    sendJson(ctx.res, 201, { apiToken, token: secret });
+  });
+
+  r.post('/api/admin/api-tokens/:id/revoke', authenticated, ownerOnly, csrfGuard, async (ctx) => {
+    const id = Number(ctx.params.id);
+    if (!Number.isSafeInteger(id) || id <= 0) throw new HttpError(400, 'Invalid token ID');
+    const existing = store.getApiTokenMetadata(id);
+    if (!existing) throw new HttpError(404, 'API token not found');
+    if (existing.revoked_at) throw new HttpError(409, 'API token is already revoked');
+    const revoked = store.revokeApiToken(id);
+    store.recordAccessEvent({
+      actorId: ctx.session.user.id,
+      actorUsername: ctx.session.user.username,
+      action: 'api_token.revoked',
+      targetId: id,
+      targetUsername: existing.name,
+    });
+    sendJson(ctx.res, 200, { apiToken: revoked });
+  });
+
   // ---- dashboard account administration ----
   r.get('/api/admin/users', authenticated, ownerOnly, async (ctx) => {
     sendJson(ctx.res, 200, { users: store.listAccounts() });
@@ -1199,13 +1263,30 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
   const botAuth = async (ctx, next) => {
     const header = ctx.req.headers.authorization ?? '';
     const token = header.startsWith('Bearer ') ? header.slice(7) : ctx.req.headers['x-api-token'];
+    const scoped = store.getApiTokenBySecret(token);
+    if (scoped) {
+      if (scoped.revoked_at) throw new HttpError(401, 'API token has been revoked');
+      if (scoped.expires_at && Date.parse(scoped.expires_at) <= Date.now()) throw new HttpError(401, 'API token has expired');
+      const requiredScope = ['GET', 'HEAD'].includes(ctx.method) ? 'read' : 'write';
+      if (!scoped.scopes.includes(requiredScope)) throw new HttpError(403, 'API token is missing the ' + requiredScope + ' scope');
+      const groupMatch = /^\/api\/bot\/groups\/(\d+)(?:\/|$)/.exec(ctx.pathname);
+      if (groupMatch && !scoped.groupIds.includes(Number(groupMatch[1]))) {
+        throw new HttpError(403, 'API token is not authorized for this group');
+      }
+      ctx.apiToken = { id: scoped.id, name: scoped.name, scopes: scoped.scopes, groupIds: scoped.groupIds };
+      ctx.roleOwner = 'api-token:' + scoped.id;
+      store.touchApiToken(scoped.id);
+      return next();
+    }
     if (!apiTokenMatches(store, token)) throw new HttpError(401, 'Invalid API token');
-    ctx.roleOwner = `bot:${token}`;
+    ctx.apiToken = null; // Legacy unrestricted token; retained for existing integrations.
+    ctx.roleOwner = 'legacy-bot';
     return next();
   };
 
   r.get('/api/bot/groups', botAuth, async (ctx) => {
-    sendJson(ctx.res, 200, store.listGroups().map((g) => ({ id: g.id, name: g.name, mode: g.policy.mode })));
+    const allowed = ctx.apiToken ? store.listGroups().filter((group) => ctx.apiToken.groupIds.includes(group.id)) : store.listGroups();
+    sendJson(ctx.res, 200, allowed.map((g) => ({ id: g.id, name: g.name, mode: g.policy.mode })));
   });
 
   r.get('/api/bot/groups/:id/members/:userId/roles', botAuth, async (ctx) => {
@@ -1233,6 +1314,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
   r.post('/api/bot/rank', botAuth, async (ctx) => {
     const body = await readJsonBody(ctx.req);
     const group = freshGroup(body.groupId);
+    if (ctx.apiToken && !ctx.apiToken.groupIds.includes(group.id)) throw new HttpError(403, 'API token is not authorized for this group');
     const role = resolveRole(group, body);
     if (!role) throw new HttpError(400, 'Unknown role');
     const user = await resolveUser({ userId: body.userId, username: body.username });
