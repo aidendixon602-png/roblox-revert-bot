@@ -63,6 +63,11 @@ test('sync pulls roles and members into the cache', async () => {
   const data = await res.json();
   assert.ok(data.roles >= 5);
   assert.ok(data.members >= 1);
+  assert.ok(data.snapshotId);
+  assert.equal(typeof data.snapshotComplete, 'boolean');
+
+  const snapshots = await (await api('/api/groups/555/snapshots')).json();
+  assert.ok(snapshots.snapshots.some((snapshot) => snapshot.id === data.snapshotId));
 
   const members = await (await api('/api/groups/555/members')).json();
   assert.ok(members.total >= 1);
@@ -284,4 +289,52 @@ test('staff activity endpoint reports counts from recorded audit entries', async
   const row = data.staff.find((actor) => actor.actor_id === 777);
   assert.ok(row);
   assert.ok(row.rank_changes >= 1);
+});
+
+
+test('group snapshots compare added, removed, and visible-role changes', async () => {
+  const before = ctx.store.createGroupSnapshot({
+    groupId: 555,
+    complete: true,
+    roles: [{ id: 2, name: 'Member', rank: 10 }, { id: 3, name: 'Officer', rank: 20 }, { id: 4, name: 'Admin', rank: 30 }],
+    members: [
+      { userId: 101, username: 'Retained', roleId: 2, roleName: 'Member', rank: 10 },
+      { userId: 102, username: 'Departed', roleId: 3, roleName: 'Officer', rank: 20 },
+    ],
+  });
+  const after = ctx.store.createGroupSnapshot({
+    groupId: 555,
+    complete: true,
+    roles: [{ id: 2, name: 'Member', rank: 10 }, { id: 3, name: 'Officer', rank: 20 }, { id: 4, name: 'Admin', rank: 30 }],
+    members: [
+      { userId: 101, username: 'Retained', roleId: 4, roleName: 'Admin', rank: 30 },
+      { userId: 103, username: 'NewMember', roleId: 2, roleName: 'Member', rank: 10 },
+    ],
+  });
+
+  const response = await api('/api/groups/555/snapshots/compare?from=' + before.id + '&to=' + after.id);
+  assert.equal(response.status, 200);
+  const result = await response.json();
+  assert.deepEqual(result.totals, { added: 1, removed: 1, changed: 1, unchanged: 0 });
+  assert.equal(result.added[0].userId, 103);
+  assert.equal(result.removed[0].userId, 102);
+  assert.equal(result.changed[0].userId, 101);
+  assert.equal(result.changed[0].after.roleName, 'Admin');
+});
+
+test('snapshot comparison detects role metadata changes even when role ID is unchanged', () => {
+  const before = ctx.store.createGroupSnapshot({
+    groupId: 555,
+    complete: true,
+    members: [{ userId: 201, username: 'RoleRename', roleId: 2, roleName: 'Member', rank: 10 }],
+  });
+  const after = ctx.store.createGroupSnapshot({
+    groupId: 555,
+    complete: true,
+    members: [{ userId: 201, username: 'RoleRename', roleId: 2, roleName: 'Senior Member', rank: 15 }],
+  });
+  const result = ctx.store.compareGroupSnapshots(555, before.id, after.id);
+  assert.equal(result.totals.changed, 1);
+  assert.equal(result.changed[0].before.roleName, 'Member');
+  assert.equal(result.changed[0].after.roleName, 'Senior Member');
 });
