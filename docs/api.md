@@ -71,3 +71,37 @@ those operations for multi-role groups.
 All APIs and Roblox connectivity are covered by offline mocks, not a live group
 integration test. Roblox APIs and permissions can change; verify on a test
 account before using live bulk actions.
+
+
+## Dashboard account administration
+
+The first-run legacy administrator is migrated to the Owner role. The Owner can manage local dashboard accounts through the authenticated dashboard API:
+
+- `GET /api/admin/users` lists accounts without password hashes.
+- `POST /api/admin/users` creates an Administrator, Moderator, or Auditor account. Usernames must be 3–32 characters; temporary passwords must be at least 12 characters.
+- `PATCH /api/admin/users/:id` changes a non-Owner account's role, username, active state, or password. Disabling an account makes its next authenticated request fail.
+- `GET /api/admin/access-log` lists sign-ins and account/incident administration events.
+
+All account-management endpoints require the Owner role. Server-side route permissions are evaluated on every authenticated request using the account's current role. Roles are:
+
+- Owner: unrestricted.
+- Administrator: group, member, security, recovery, alert, incident, and settings administration.
+- Moderator: dashboard/audit review, alerts, incident viewing, and recovery actions permitted by route policy.
+- Auditor: read-only dashboard, audit, and incident review.
+
+The Owner account is intentionally excluded from ordinary account changes. Change its password through the authenticated password endpoint or its configured environment credential.
+
+## Incident Center
+
+- `GET /api/incidents?groupId=123&status=open&severity=critical` lists correlated incidents.
+- `GET /api/incidents/:id` returns an incident and its timeline.
+- `PATCH /api/incidents/:id` updates status, assignee, or resolution summary.
+- `POST /api/incidents/:id/notes` records a responder note.
+
+Incident status writes and notes require the `manage_incidents` permission. The current built-in Administrator and Owner roles have this permission. Incident event timelines link detections back to cached audit action IDs where available.
+
+## Staff activity
+
+- `GET /api/groups/:id/staff-activity?days=30` returns audit-backed staff activity counts for a bounded 1–365 day window.
+
+The endpoint reports observed actions only. Activity volume is not a misconduct determination.
