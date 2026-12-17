@@ -70,6 +70,10 @@ export class Monitor {
       for (const group of this.store.listGroups()) {
         if (!group.enabled) continue;
         const health = this.getConnectionStatus(group.id);
+        if (!group.apiKey && !group.cookie) {
+          this.setGroupHealth(group.id, { status: 'missing_credentials', manualActionRequired: true, lastError: 'Add an Open Cloud API key or Roblox cookie.' });
+          continue;
+        }
         if (health.nextRetryAt && health.nextRetryAt > Date.now()) continue;
         try {
           const result = await this.pollGroup(group);
