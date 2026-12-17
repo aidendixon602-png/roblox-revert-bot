@@ -242,6 +242,8 @@ export class GroupApi {
     this.groupId = Number(group.id);
     this.apiKey = group.apiKey || null;
     this.cookie = group.cookie || null;
+    this.apiKeyInvalid = !arguments[1]?.forceCredentialCheck && group.apiKeyStatus === 'invalid';
+    this.cookieInvalid = !arguments[1]?.forceCredentialCheck && group.cookieStatus === 'invalid';
     this.oauthAccessToken = group.oauthAccessToken || null;
     this.oauthRefreshToken = group.oauthRefreshToken || null;
     this.oauthAccessExpiresAt = group.oauthAccessExpiresAt || null;
@@ -263,6 +265,9 @@ export class GroupApi {
     const expires = Date.parse(this.oauthAccessExpiresAt ?? '');
     if (!forceRefresh && this.oauthAccessToken && Number.isFinite(expires) && expires - Date.now() > 90_000) {
       return this.oauthAccessToken;
+    }
+    if (['manual_required', 'refresh_uncertain'].includes(this.oauthStatus)) {
+      throw new RobloxError('Roblox OAuth authorization needs manual attention before it can be refreshed again.', { status: 401, code: 'oauth_manual_required' });
     }
     if (!this.oauthRefreshToken) {
       if (this.oauthAccessToken && (!Number.isFinite(expires) || expires > Date.now())) return this.oauthAccessToken;
@@ -323,11 +328,16 @@ export class GroupApi {
   }
 
   async cloudRequest(url, options = {}) {
-    if (this.apiKey) {
+    if (this.apiKey && !this.apiKeyInvalid) {
       try {
         return await request(url, { ...options, apiKey: this.apiKey });
       } catch (err) {
-        if (![401, 403].includes(err.status) || !this.oauthRefreshToken && !this.oauthAccessToken) throw err;
+        if (![401, 403].includes(err.status) || (!this.oauthRefreshToken && !this.oauthAccessToken)) {
+          this.apiKeyInvalid = [401, 403].includes(err.status);
+          if (this.apiKeyInvalid) this.store?.updateGroupState(this.groupId, { apiKeyStatus: 'invalid', authStatus: 'manual_required', authDetail: 'Open Cloud API key was rejected by Roblox.' });
+          throw err;
+        }
+        this.apiKeyInvalid = true;
         this.store?.updateGroupState(this.groupId, {
           apiKeyStatus: 'invalid',
           authStatus: 'degraded',
@@ -590,7 +600,7 @@ export class GroupApi {
       return url.toString();
     };
 
-    if (this.apiKey) {
+    if (this.apiKey && !this.apiKeyInvalid) {
       try {
         const data = await request(build(this.base.apis), { apiKey: this.apiKey });
         this.apiKeyInvalid = false;
@@ -604,10 +614,10 @@ export class GroupApi {
           authDetail: 'The Open Cloud API key was rejected by Roblox. A cookie fallback may still provide audit reads.',
           lastAuthCheckedAt: new Date().toISOString(),
         });
-        if (!this.cookie) throw err;
+        if (!this.canCookie) throw err;
       }
     }
-    if (this.cookie) {
+    if (this.canCookie) {
       try {
         const data = await request(
           build(this.base.groups).replace('/legacy-groups/v1/groups', '/v1/groups'),
