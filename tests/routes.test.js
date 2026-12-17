@@ -222,3 +222,69 @@ test('reverting a non-existent action returns 404', async () => {
   const res = await api('/api/groups/555/audit/99999/revert', { method: 'POST', body: {} });
   assert.equal(res.status, 404);
 });
+
+
+test('incident center persists detections, notes and status changes', async () => {
+  const incident = ctx.store.upsertIncident({
+    groupId: 555,
+    incidentKey: 'test-incident:9001',
+    severity: 'warning',
+    title: 'Test suspicious activity',
+    detail: 'A mock audit event was flagged.',
+    actorId: 9001,
+    targetId: 9002,
+  });
+  assert.ok(incident.id);
+  const repeated = ctx.store.upsertIncident({
+    groupId: 555,
+    incidentKey: 'test-incident:9001',
+    severity: 'critical',
+    title: 'Test suspicious activity escalated',
+    detail: 'A second event was correlated.',
+    actorId: 9001,
+    targetId: 9002,
+  });
+  assert.equal(repeated.id, incident.id);
+  assert.equal(repeated.severity, 'critical');
+
+  const list = await api('/api/incidents?groupId=555');
+  assert.equal(list.status, 200);
+  const listed = (await list.json()).incidents.find((row) => row.id === incident.id);
+  assert.ok(listed);
+
+  const note = await api('/api/incidents/' + incident.id + '/notes', {
+    method: 'POST',
+    body: { note: 'Reviewed the audit evidence.' },
+  });
+  assert.equal(note.status, 201);
+
+  const update = await api('/api/incidents/' + incident.id, {
+    method: 'PATCH',
+    body: { status: 'investigating', resolution: 'Investigation opened.' },
+  });
+  assert.equal(update.status, 200);
+  assert.equal(update.body, undefined);
+
+  const detail = await (await api('/api/incidents/' + incident.id)).json();
+  assert.equal(detail.incident.status, 'investigating');
+  assert.equal(detail.incident.resolution, 'Investigation opened.');
+  assert.ok(detail.events.some((event) => event.event_type === 'note'));
+  assert.ok(detail.events.some((event) => event.event_type === 'status_changed'));
+});
+
+test('staff activity endpoint reports counts from recorded audit entries', async () => {
+  ctx.store.insertAction(555, {
+    actionType: 'ChangeRank',
+    actorId: 777,
+    actorName: 'MockStaff',
+    targetId: 888,
+    targetName: 'MockTarget',
+    createdAt: new Date().toISOString(),
+  });
+  const res = await api('/api/groups/555/staff-activity?days=30');
+  assert.equal(res.status, 200);
+  const data = await res.json();
+  const row = data.staff.find((actor) => actor.actor_id === 777);
+  assert.ok(row);
+  assert.ok(row.rank_changes >= 1);
+});
