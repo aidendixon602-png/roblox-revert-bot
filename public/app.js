@@ -2169,7 +2169,7 @@ async function renderBackups() {
   view.innerHTML = `
     <div class="card">
       <div class="row-between" style="gap:12px;flex-wrap:wrap">
-        <div><h3>Database backups</h3><p class="muted small">Creates a consistent SQLite snapshot and verifies it with a quick integrity check.</p></div>
+        <div><h3>Database backups</h3><p class="muted small">Creates a consistent SQLite snapshot and verifies it with a quick integrity check.</p><p class="muted small">Scheduled: ${data.schedule?.enabled ? `Every ${data.schedule.intervalHours} hour(s), keeping ${data.schedule.retention} backups.` : "Disabled"}</p></div>
         <button class="btn btn-primary" id="backup-create">Create backup now</button>
       </div>
       <div class="grid grid-2" style="margin-top:14px">
