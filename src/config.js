@@ -37,7 +37,9 @@ export const config = {
   robloxOAuthClientId: process.env.ROBLOX_OAUTH_CLIENT_ID ?? null,
   robloxOAuthClientSecret: process.env.ROBLOX_OAUTH_CLIENT_SECRET ?? null,
   auditPagesPerPoll: Math.max(1, Math.min(20, Math.trunc(Number(process.env.AUDIT_PAGES_PER_POLL ?? 5) || 5))),
-  pollBackoffMaxMinutes: Math.max(5, Math.min(240, Math.trunc(Number(process.env.POLL_BACKOFF_MAX_MINUTES ?? 60) || 60)),
+  pollBackoffMaxMinutes: Math.max(5, Math.min(240, Math.trunc(Number(process.env.POLL_BACKOFF_MAX_MINUTES ?? 60) || 60))),
+  groupSyncIntervalHours: Math.max(1, Math.min(168, Number(process.env.GROUP_SYNC_INTERVAL_HOURS ?? 6) || 6)),
+  groupSyncPagesPerRun: Math.max(1, Math.min(100, Math.trunc(Number(process.env.GROUP_SYNC_PAGES_PER_RUN ?? 20) || 20))),
   adminUser: process.env.ADMIN_USER ?? 'admin',
   adminPassword: process.env.ADMIN_PASSWORD ?? null,
   sessionSecret:
