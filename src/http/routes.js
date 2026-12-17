@@ -204,8 +204,8 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     const group = freshGroup(ctx.params.id);
     const body = await readJsonBody(ctx.req);
     const operation = String(body.operation ?? '');
-    if (!['add', 'remove', 'kick'].includes(operation)) throw new HttpError(400, 'Operation must be add, remove, or kick');
-    const maxUsers = operation === 'kick' ? 50 : 25;
+    if (!['add', 'remove', 'kick', 'rank'].includes(operation)) throw new HttpError(400, 'Operation must be add, remove, kick, or rank');
+    const maxUsers = operation === 'kick' ? 50 : operation === 'rank' ? 100 : 25;
     if (!Array.isArray(body.users) || !body.users.length || body.users.length > maxUsers) throw new HttpError(400, 'Provide 1–' + maxUsers + ' users');
     let payload;
     let preview;
@@ -217,6 +217,39 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
       if (!ready.length) throw new HttpError(422, 'No eligible members were found in the preview');
       payload = { operation, roleId, users: ready.map((entry) => entry.userId) };
       preview = { role: rolePreview.role, entries: rolePreview.entries };
+    } else if (operation === 'rank') {
+      if (!group.apiKey) throw new HttpError(400, 'A valid Open Cloud API key is required for approved bulk set-rank operations');
+      const roleId = Number(body.roleId);
+      if (!Number.isSafeInteger(roleId) || roleId <= 0) throw new HttpError(400, 'A valid role ID is required');
+      const api = new GroupApi(group);
+      const role = (await api.getRoles()).find((item) => item.id === roleId);
+      if (!role || role.rank <= 1 || role.rank >= 255) throw new HttpError(400, 'Role not found or not assignable');
+      const seen = new Set();
+      const entries = [];
+      for (const input of body.users) {
+        const entry = normalizeUserInput(input);
+        if (!entry) { entries.push({ input, ready: false, reason: 'Invalid user ID or username' }); continue; }
+        try {
+          const user = await resolveUser(entry);
+          if (!user || !Number.isSafeInteger(Number(user.userId)) || Number(user.userId) <= 0) throw new Error('User not found');
+          const userId = Number(user.userId);
+          if (seen.has(userId)) throw new Error('Duplicate user');
+          seen.add(userId);
+          if (group.policy.watchTargetIds.map(Number).includes(userId)) throw new Error('User is on the watch list');
+          const membership = await api.findMembership(userId);
+          if (!membership) throw new Error('Membership not found');
+          entries.push({ userId, username: user.username ?? null, ready: true });
+        } catch (err) { entries.push({ input: entry.username ?? entry.userId, ready: false, reason: err.message }); }
+      }
+      const ready = entries.filter((entry) => entry.ready);
+      if (!ready.length) throw new HttpError(422, 'No eligible members were found in the preview');
+      payload = { operation: 'rank', roleId, users: ready.map((entry) => entry.userId) };
+      preview = {
+        role: { id: role.id, name: role.name, rank: role.rank },
+        entries,
+        warning: 'Set-rank can replace a member’s other group roles. Verify that this is intentional before approving.',
+        replacesOtherRoles: true,
+      };
     } else {
       if (!group.cookie) throw new HttpError(400, 'A Roblox cookie with group kick permission is required for kick requests');
       const seen = new Set();
@@ -283,6 +316,82 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
       }
       result = await roleOperations.execute(group, approvalOwner, { previewId: currentPreview.previewId, confirmation: 'APPLY' }, { approved: true });
       preview = currentPreview;
+    } else if (approval.operation === 'rank') {
+      if (!group.apiKey) throw new HttpError(409, 'The Open Cloud API key is no longer configured');
+      const api = new GroupApi(group);
+      const role = (await api.getRoles()).find((item) => item.id === Number(approval.payload.roleId));
+      if (!role || role.rank <= 1 || role.rank >= 255) {
+        store.updateApproval(id, { status: 'stale' });
+        throw new HttpError(409, 'The selected role changed or is no longer assignable. Submit a new request.');
+      }
+      const entries = [];
+      for (const userId of approval.payload.users) {
+        try {
+          if (group.policy.watchTargetIds.map(Number).includes(Number(userId))) throw new Error('User is on the watch list');
+          const user = await resolveUser({ userId });
+          if (!user) throw new Error('User not found');
+          const membership = await api.findMembership(userId);
+          if (!membership) throw new Error('Membership not found');
+          entries.push({ userId, username: user.username ?? null, ready: true, membership });
+        } catch (err) {
+          entries.push({ userId, ready: false, reason: err.message });
+        }
+      }
+      if (entries.some((entry) => !entry.ready)) {
+        store.updateApproval(id, {
+          status: 'stale',
+          preview: {
+            role: { id: role.id, name: role.name, rank: role.rank },
+            entries: entries.map(({ membership, ...entry }) => entry),
+            warning: 'Set-rank can replace a member’s other group roles.',
+            replacesOtherRoles: true,
+          },
+        });
+        throw new HttpError(409, 'One or more members are no longer eligible. The request is stale and must be submitted again.');
+      }
+      const results = [];
+      for (const entry of entries) {
+        let status = 'failed';
+        let message = '';
+        try {
+          try {
+            await api.setRank(entry.userId, role, { membership: entry.membership });
+          } catch (err) {
+            if (!err.status || err.status >= 500) err.outcomeUnknown = true;
+            throw err;
+          }
+          status = 'success';
+          message = 'Set rank to ' + role.name;
+          store.upsertMembers(group.id, [{
+            userId: entry.userId,
+            username: entry.username,
+            roleId: role.id,
+            roleName: role.name,
+            rank: role.rank,
+          }]);
+        } catch (err) {
+          status = err.outcomeUnknown ? 'unknown' : 'failed';
+          message = status === 'unknown' ? err.message + '. Verify on Roblox before retrying.' : err.message;
+        }
+        store.addRevert({
+          groupId: group.id,
+          kind: 'approval-set-rank',
+          targetUserId: entry.userId,
+          targetName: entry.username,
+          toRole: role.name,
+          status,
+          message: message + ' (approved request #' + id + '; other roles may have been replaced)',
+          automated: false,
+        });
+        results.push({ userId: entry.userId, username: entry.username, status, message });
+      }
+      result = { operation: 'rank', role: { id: role.id, name: role.name, rank: role.rank }, results };
+      preview = {
+        role: { id: role.id, name: role.name, rank: role.rank },
+        entries: entries.map(({ membership, ...entry }) => entry),
+        warning: 'Set-rank can replace a member’s other group roles.',
+        replacesOtherRoles: true,
+      };
     } else if (approval.operation === 'kick') {
       if (!group.cookie) throw new HttpError(409, 'The group kick credential is no longer configured');
       const api = new GroupApi(group);
@@ -836,7 +945,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     if (!role) throw new HttpError(400, 'Provide roleId, rank or role name');
     const users = Array.isArray(body.users) ? body.users : [];
     if (!users.length) throw new HttpError(400, 'Provide at least one user (userId or username)');
-    if (users.length > 1) throw new HttpError(403, 'Bulk set-rank is disabled because it can replace members’ other roles. Use reviewed additive role changes instead.');
+    if (users.length > 1) throw new HttpError(403, 'Bulk set-rank requires a second administrator approval. Submit the operation to the Approvals queue.');
     const api = new GroupApi(group);
     const results = [];
     for (const raw of users.slice(0, 100)) {
