@@ -189,6 +189,21 @@ export async function requireOwner(ctx, next) {
   return next();
 }
 
+/** Middleware: CSRF guard for state-changing requests (SameSite=Lax + header check). */
+export async function csrfGuard(ctx, next) {
+  if (['GET', 'HEAD', 'OPTIONS'].includes(ctx.method)) return next();
+  const origin = ctx.req.headers.origin;
+  const host = ctx.req.headers.host;
+  if (origin && host) {
+    try {
+      if (new URL(origin).host !== host) throw new HttpError(403, 'Cross-origin request blocked');
+    } catch {
+      throw new HttpError(403, 'Invalid origin');
+    }
+  }
+  return next();
+}
+
 // Simple bearer tokens for the bot API (used by external scripts / Discord bots).
 export function ensureApiToken(store) {
   let token = store.getSetting('api.token');
