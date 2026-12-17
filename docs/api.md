@@ -148,3 +148,11 @@ Snapshot identity is numeric Roblox user ID. Usernames are display metadata. The
 - `GET /api/diagnostics` returns monitor status/counters, per-group health and credential-presence flags, database quick-check results, local record counts, and whether credential encryption is configured.
 
 This endpoint requires the Administrator or Owner role. It does not return API keys, cookies, or other credential values.
+
+
+## Database backups
+
+- `GET /api/backups` lists locally saved backups.
+- `POST /api/backups` creates a consistent SQLite backup, verifies it with `PRAGMA quick_check`, applies retention (1–100, default 10), and records the action in the access history.
+
+Both endpoints are Owner-only. Files are stored in a `backups/` folder beside the database and are written with restrictive local file permissions. Backups include the database's sensitive group credentials and operational history. They do not include the `.env` file or the credential-encryption key. Keep those separately. Restore and scheduled backup automation are not yet available.
