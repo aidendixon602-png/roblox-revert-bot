@@ -492,7 +492,11 @@ export class Store {
       const previous = before.get(userId);
       if (!previous) {
         added.push(current);
-      } else if (Number(previous.roleId ?? 0) !== Number(current.roleId ?? 0)) {
+      } else if (
+        Number(previous.roleId ?? 0) !== Number(current.roleId ?? 0) ||
+        String(previous.roleName ?? '') !== String(current.roleName ?? '') ||
+        Number(previous.rank ?? -1) !== Number(current.rank ?? -1)
+      ) {
         changed.push({ userId, username: current.username ?? previous.username, before: previous, after: current });
       } else {
         unchanged += 1;
