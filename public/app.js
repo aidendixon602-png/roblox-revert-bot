@@ -150,6 +150,7 @@ function applyNavigationAccess() {
     access: !isOwner,
     diagnostics: !isAdministrator,
     backups: !isOwner,
+    'api-tokens': !isOwner,
     settings: !isAdministrator,
     ranking: !isAdministrator,
     protection: !isAdministrator,
@@ -289,6 +290,7 @@ const ROUTES = {
   access: { title: 'Access control', sub: 'Manage dashboard accounts and review administrative access', render: renderAccessControl },
   diagnostics: { title: 'Diagnostics', sub: 'Monitor health, group connections, and database integrity', render: renderDiagnostics },
   backups: { title: 'Database backups', sub: 'Create and review consistent local SQLite backups', render: renderBackups },
+  'api-tokens': { title: 'API tokens', sub: 'Create restricted credentials for integrations and scripts', render: renderApiTokens },
 };
 
 function route() {
@@ -1968,6 +1970,145 @@ async function openIncidentDetail(id) {
       },
     });
   } catch (err) { toast(err.message, 'error'); }
+}
+
+// ---------------------------------------------------------------------------
+// Scoped API tokens
+// ---------------------------------------------------------------------------
+async function renderApiTokens() {
+  const view = $('#view');
+  if (state.user?.role !== 'owner') {
+    view.innerHTML = '<div class="danger-box">Only the Owner account can create or revoke API tokens.</div>';
+    return;
+  }
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading API tokens…</div>';
+  const [tokenData, groups] = await Promise.all([
+    api('/api/admin/api-tokens'),
+    api('/api/groups'),
+  ]);
+  view.innerHTML = `
+    <div class="card">
+      <h3>Create scoped token</h3>
+      <p class="muted small">Create a separate token for each integration. Secrets are shown once and only their hashes are saved.</p>
+      <form id="api-token-create" style="margin-top:12px">
+        <div class="grid grid-2">
+          <div class="field"><label>Token name</label><input name="name" required minlength="2" maxlength="48" placeholder="Discord security bot" /></div>
+          <div class="field"><label>Expiration</label><select name="expiresInDays"><option value="30">30 days</option><option value="90" selected>90 days</option><option value="180">180 days</option><option value="365">365 days</option><option value="0">Never expires</option></select></div>
+        </div>
+        <div class="field"><label>Allowed groups</label>
+          <select id="api-token-groups" multiple size="5" required>
+            ${groups.map((group) => '<option value="' + group.id + '">' + esc(group.name ?? 'Group ' + group.id) + ' · ' + group.id + '</option>').join('')}
+          </select>
+          <span class="hint">Hold Ctrl or Command to select more than one group.</span>
+        </div>
+        <div class="field"><label>Permissions</label>
+          <div class="row" style="gap:18px;flex-wrap:wrap">
+            <label class="row"><input type="checkbox" id="api-token-read" checked /> Read audit, roles, and group list</label>
+            <label class="row"><input type="checkbox" id="api-token-write" /> Preview and execute role operations</label>
+          </div>
+        </div>
+        <button class="btn btn-primary" type="submit">Create API token</button>
+      </form>
+      <div id="api-token-once" style="margin-top:12px"></div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <h3>Existing tokens</h3>
+      <div class="table-wrap" style="margin-top:12px">
+        <table><thead><tr><th>Token</th><th>Groups</th><th>Scopes</th><th>Expires</th><th>Last used</th><th>Status</th><th></th></tr></thead>
+        <tbody>
+          ${tokenData.tokens.length ? tokenData.tokens.map((token) => `
+            <tr>
+              <td><strong>${esc(token.name)}</strong><div class="muted small">rbx_••••••${esc(token.token_hint)} · #${token.id}</div></td>
+              <td class="small">${token.groupIds.map((id) => esc(groups.find((group) => group.id === id)?.name ?? id)).join(', ')}</td>
+              <td class="small">${esc(token.scopes.join(', '))}</td>
+              <td class="small">${token.expires_at ? esc(fmtDateTime(token.expires_at)) : 'Never'}</td>
+              <td class="small">${token.last_used_at ? esc(timeAgo(token.last_used_at)) : 'Never'}</td>
+              <td><span class="chip ${token.revoked_at ? 'bad' : 'good'}">${token.revoked_at ? 'Revoked' : 'Active'}</span></td>
+              <td>${token.revoked_at ? '' : '<button class="btn btn-sm btn-danger api-token-revoke" data-id="' + token.id + '">Revoke</button>'}</td>
+            </tr>`).join('') : '<tr><td colspan="7"><div class="empty">No scoped API tokens have been created.</div></td></tr>'}
+        </tbody></table>
+      </div>
+    </div>
+    <div class="warn-box" style="margin-top:14px">The legacy shared Bot API token remains available for existing integrations. Scoped tokens restrict both groups and read/write permissions. Migrate integrations to scoped tokens and rotate the legacy token when you are ready to retire it.</div>
+  `;
+
+  $('#api-token-create').addEventListener('submit', async (event) => {
+    event.preventDefault();
+    const groupIds = $('#api-token-groups option').filter((option) => option.selected).map((option) => Number(option.value));
+    const scopes = [];
+    if ($('#api-token-read').checked) scopes.push('read');
+    if ($('#api-token-write').checked) scopes.push('write');
+    if (!groupIds.length) return toast('Select at least one group', 'error');
+    if (!scopes.length) return toast('Select at least one permission scope', 'error');
+    const form = event.currentTarget;
+    const payload = {
+      name: new FormData(form).get('name'),
+      expiresInDays: Number(new FormData(form).get('expiresInDays')),
+      groupIds,
+      scopes,
+    };
+    try {
+      const result = await api('/api/admin/api-tokens', { method: 'POST', body: payload });
+      $('#api-token-once').innerHTML = `
+        <div class="card">
+          <strong>Copy this token now. It will not be shown again.</strong>
+          <div class="row" style="margin-top:8px;gap:8px">
+            <input id="api-token-secret" type="password" value="${esc(result.token)}" readonly />
+            <button class="btn btn-sm" id="api-token-reveal">Show</button>
+            <button class="btn btn-sm btn-primary" id="api-token-copy">Copy</button>
+          </div>
+        </div>
+      `;
+      $('#api-token-reveal').addEventListener('click', () => {
+        const input = $('#api-token-secret');
+        input.type = input.type === 'password' ? 'text' : 'password';
+      });
+      $('#api-token-copy').addEventListener('click', async () => {
+        try {
+          await navigator.clipboard.writeText(result.token);
+          toast('Token copied', 'success');
+        } catch { toast('Clipboard access was unavailable. Reveal and copy the token manually.', 'error'); }
+      });
+      toast('Scoped API token created', 'success');
+      await renderApiTokensListOnly();
+    } catch (err) { toast(err.message, 'error'); }
+  });
+
+  $('.api-token-revoke').forEach((button) => button.addEventListener('click', async () => {
+    if (!confirm('Revoke this token immediately? Integrations using it will stop authenticating.')) return;
+    try {
+      await api('/api/admin/api-tokens/' + button.dataset.id + '/revoke', { method: 'POST', body: {} });
+      toast('API token revoked', 'success');
+      await renderApiTokens();
+    } catch (err) { toast(err.message, 'error'); }
+  }));
+}
+
+async function renderApiTokensListOnly() {
+  const current = await api('/api/admin/api-tokens');
+  const groups = await api('/api/groups');
+  const body = $('tbody');
+  // Keep the one-time secret visible while refreshing only the table rows.
+  if (!body) return;
+  body.innerHTML = current.tokens.map((token) => `
+    <tr>
+      <td><strong>${esc(token.name)}</strong><div class="muted small">rbx_••••••${esc(token.token_hint)} · #${token.id}</div></td>
+      <td class="small">${token.groupIds.map((id) => esc(groups.find((group) => group.id === id)?.name ?? id)).join(', ')}</td>
+      <td class="small">${esc(token.scopes.join(', '))}</td>
+      <td class="small">${token.expires_at ? esc(fmtDateTime(token.expires_at)) : 'Never'}</td>
+      <td class="small">${token.last_used_at ? esc(timeAgo(token.last_used_at)) : 'Never'}</td>
+      <td><span class="chip ${token.revoked_at ? 'bad' : 'good'}">${token.revoked_at ? 'Revoked' : 'Active'}</span></td>
+      <td>${token.revoked_at ? '' : '<button class="btn btn-sm btn-danger api-token-revoke" data-id="' + token.id + '">Revoke</button>'}</td>
+    </tr>`).join('');
+  $('.api-token-revoke').forEach((button) => button.addEventListener('click', async () => {
+    if (!confirm('Revoke this token immediately? Integrations using it will stop authenticating.')) return;
+    try {
+      await api('/api/admin/api-tokens/' + button.dataset.id + '/revoke', { method: 'POST', body: {} });
+      toast('API token revoked', 'success');
+      await renderApiTokens();
+    } catch (err) { toast(err.message, 'error'); }
+  }));
 }
 
 // ---------------------------------------------------------------------------
