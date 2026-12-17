@@ -1478,6 +1478,7 @@ async function renderSettings() {
         group
           ? `<div class="card">
         <h3>Credentials · ${esc(group.name ?? `Group ${group.id}`)}</h3>
+        ${group.connection?.manualActionRequired ? '<div class="warn-box" style="margin-top:12px">Manual authentication required. Roblox rejected the saved credentials or none are configured. Replace the API key or cookie, save, then run Test credentials.</div>' : ''}
         <div class="grid grid-2" style="margin-top:12px">
           <div class="field">
             <label>Open Cloud API key ${group.hasApiKey ? '<span class="chip good">configured</span>' : '<span class="chip warning">missing</span>'}</label>
