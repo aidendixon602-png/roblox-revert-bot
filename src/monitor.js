@@ -17,6 +17,7 @@ export class Monitor {
     this.pollIntervalMs = 20_000;
     this.alertsSinceStart = 0;
     this.actionsSinceStart = 0;
+    this.groupHealth = new Map();
   }
 
   start(intervalSeconds) {
@@ -35,17 +36,75 @@ export class Monitor {
     this.timer = null;
   }
 
+  getConnectionStatus(groupId) {
+    const state = this.groupHealth.get(Number(groupId));
+    if (state) return { ...state, retryInSeconds: Math.max(0, Math.ceil((state.nextRetryAt ?? 0) - Date.now()) / 1000) };
+    const group = this.store.getGroup(groupId);
+    return {
+      status: group?.apiKey || group?.cookie ? 'pending' : 'missing_credentials',
+      consecutiveFailures: 0,
+      lastSuccessAt: null,
+      lastError: group?.lastError ?? null,
+      manualActionRequired: false,
+      retryInSeconds: 0,
+    };
+  }
+
+  setGroupHealth(groupId, patch) {
+    const previous = this.groupHealth.get(Number(groupId)) ?? {
+      status: 'pending', consecutiveFailures: 0, lastSuccessAt: null,
+      lastError: null, nextRetryAt: 0, manualActionRequired: false,
+    };
+    const next = { ...previous, ...patch };
+    this.groupHealth.set(Number(groupId), next);
+    if (previous.status !== next.status) {
+      logger.info(`Group ${groupId}: connection status ${previous.status} -> ${next.status}`);
+    }
+    return next;
+  }
+
   async tick() {
     if (this.running) return;
     this.running = true;
     try {
       for (const group of this.store.listGroups()) {
         if (!group.enabled) continue;
+        const health = this.getConnectionStatus(group.id);
+        if (health.nextRetryAt && health.nextRetryAt > Date.now()) continue;
         try {
-          await this.pollGroup(group);
+          const result = await this.pollGroup(group);
+          const previous = this.getConnectionStatus(group.id);
+          const warning = result?.readOnlyFallback === true;
+          this.setGroupHealth(group.id, {
+            status: warning ? 'credential_warning' : 'connected',
+            consecutiveFailures: 0,
+            lastSuccessAt: new Date().toISOString(),
+            lastError: warning ? 'Open Cloud API key was rejected. Cookie fallback is active; update the API key to restore full protection.' : null,
+            nextRetryAt: 0,
+            manualActionRequired: warning,
+          });
+          this.store.updateGroupState(group.id, { lastError: warning ? 'Open Cloud API key rejected; cookie fallback active. Update the API key to restore full protection.' : null });
+          if (previous.status === 'disconnected' || previous.status === 'reauth_required') {
+            logger.info(`Group ${group.id}: Roblox connection recovered.`);
+          }
         } catch (err) {
-          logger.warn(`Poll failed for group ${group.id}: ${err.message}`);
-          this.store.updateGroupState(group.id, { lastError: err.message });
+          const previous = this.getConnectionStatus(group.id);
+          const failures = (previous.consecutiveFailures ?? 0) + 1;
+          const authFailure = [401, 403].includes(err.status);
+          const delayMs = authFailure
+            ? 15 * 60_000
+            : Math.min(15 * 60_000, 30_000 * (2 ** Math.min(failures - 1, 5)));
+          const status = authFailure ? 'reauth_required' : 'disconnected';
+          const nextRetryAt = Date.now() + delayMs;
+          const message = String(err.message ?? 'Roblox connection failed').slice(0, 500);
+          this.setGroupHealth(group.id, {
+            status, consecutiveFailures: failures, lastError: message,
+            nextRetryAt, manualActionRequired: authFailure,
+          });
+          this.store.updateGroupState(group.id, { lastError: message });
+          if (previous.status !== status || failures === 1 || failures % 5 === 0) {
+            logger.warn(`Group ${group.id}: ${authFailure ? 'authentication rejected' : 'connection interrupted'}; retry in ${Math.ceil(delayMs / 1000)}s. ${message}`);
+          }
         }
       }
       this.lastRun = new Date().toISOString();
@@ -69,7 +128,10 @@ export class Monitor {
     try {
       ({ roles: fresh, usedPublicFallback } = await api.getReadableRoles());
     } catch (err) {
-      throw new Error(`Role refresh failed: ${err.message}`);
+      const wrapped = new Error(`Role refresh failed: ${err.message}`);
+      wrapped.status = err.status;
+      wrapped.code = err.code;
+      throw wrapped;
     }
     if (!fresh.length) throw new Error('Role refresh failed: Roblox returned no roles');
     // A public fallback may omit private roles. Do not replace a complete cache
@@ -97,6 +159,9 @@ export class Monitor {
         const joinPage = await auditApi.fetchAuditLog({ limit: 50, actionType, sortOrder: 'Desc' });
         joinEntries.push(...joinPage.entries);
       } catch (err) {
+        // An auth failure invalidates the whole batch. Do not import the
+        // unfiltered page when a required filtered page could not be verified.
+        if ([401, 403].includes(err.status)) throw err;
         logger.debug(`Group ${group.id}: ${actionType} audit page unavailable (${err.message})`);
       }
     }
