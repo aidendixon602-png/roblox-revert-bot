@@ -1096,6 +1096,24 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     sendJson(ctx.res, 200, { ok: true });
   });
 
+  // ---- database backups ----
+  r.get('/api/backups', authenticated, ownerOnly, async (ctx) => {
+    sendJson(ctx.res, 200, { backups: store.listBackups() });
+  });
+
+  r.post('/api/backups', authenticated, ownerOnly, csrfGuard, async (ctx) => {
+    const body = await readJsonBody(ctx.req);
+    const retention = Math.max(1, Math.min(100, Math.trunc(Number(body.retention) || 10)));
+    const backup = store.createBackup({ retention });
+    store.recordAccessEvent({
+      actorId: ctx.session.user.id,
+      actorUsername: ctx.session.user.username,
+      action: 'database.backup_created',
+      detail: backup.name + ' (' + backup.sizeBytes + ' bytes)',
+    });
+    sendJson(ctx.res, 201, { backup, backups: store.listBackups() });
+  });
+
   // ---- diagnostics ----
   r.get('/api/diagnostics', authenticated, async (ctx) => {
     const db = store.getDatabaseDiagnostics();
