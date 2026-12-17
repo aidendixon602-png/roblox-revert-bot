@@ -770,7 +770,7 @@ async function renderIncident() {
     host.innerHTML = `
       <div class="card stack">
         ${canRestoreRoles ? '' : '<div class="warn-box">This search is read-only because the Open Cloud key is missing or rejected. Public roles may omit private roles. Adding roles without replacing other roles requires a valid key.</div>'}
-        <div><h3>Review this page</h3><p class="muted small">Select only entries you verified. Up to 25 different targets per batch. Names may be display names; user IDs identify the account.</p></div>
+        <div><h3>Review this page</h3><p class="muted small">Select only entries you verified. Up to 25 different targets per batch. Names may be display names; user IDs identify the account.</p><p class="muted small">Fetched ${page.fetchedCount ?? page.entries.length} record(s); newly archived ${page.newlyArchivedCount ?? 0}. Previously archived records remain available in Saved History and are not duplicated.</p></div>
         <div class="table-wrap"><table><thead><tr><th>Select</th><th>When</th><th>Target / ID</th><th>Action</th><th>Details</th></tr></thead><tbody>
         ${page.entries.length ? page.entries.map((e) => `<tr>
           <td><input class="incident-select" type="checkbox" value="${e.index}" ${!canRestoreRoles || !e.targetId || e.processed ? 'disabled' : ''} aria-label="Select target ${esc(e.targetId ?? 'unavailable')}" /></td>
