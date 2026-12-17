@@ -235,7 +235,12 @@ function openAddGroup() {
       <div class="field">
         <label>.ROBLOSECURITY cookie <span class="muted">(optional)</span></label>
         <input id="ag-cookie" type="password" placeholder="for legacy audit reads and kicking members" />
-        <span class="hint">A cookie can authenticate legacy audit reads and kicks. It is a sensitive account session, stored unencrypted on this server. Additive multi-role recovery requires an Open Cloud key.</span>
+        <span class="hint">A cookie can authenticate legacy audit reads and kicks. It is a sensitive account session and is encrypted at rest when credential encryption is configured. Additive multi-role recovery requires Open Cloud authorization.</span>
+      </div>
+      <div class="field">
+        <label>Roblox OAuth refresh token <span class="muted">(optional)</span></label>
+        <input id="ag-oauth" type="password" placeholder="refresh token from your Roblox OAuth authorization" />
+        <span class="hint">Requires ROBLOX_OAUTH_CLIENT_ID and ROBLOX_OAUTH_CLIENT_SECRET on the server. OAuth can refresh Open Cloud access; the legacy audit endpoint still needs an API key or cookie.</span>
       </div>
       <div class="field">
         <label>Discord/Slack webhook <span class="muted">(optional)</span></label>
@@ -250,6 +255,7 @@ function openAddGroup() {
           groupId: Number($('#ag-id').value),
           apiKey: $('#ag-key').value.trim() || undefined,
           cookie: $('#ag-cookie').value.trim() || undefined,
+          oauthRefreshToken: $('#ag-oauth').value.trim() || undefined,
           webhookUrl: $('#ag-webhook').value.trim() || undefined,
         };
         if (!payload.groupId) return toast('Enter a group id', 'error');
@@ -1457,6 +1463,11 @@ async function renderSettings() {
         group
           ? `<div class="card">
         <h3>Credentials · ${esc(group.name ?? `Group ${group.id}`)}</h3>
+        <div class="row" style="margin-top:8px;gap:8px;flex-wrap:wrap">
+          <span class="chip ${esc(group.connectionStatus ?? 'unknown')}">${esc(group.connectionStatus ?? 'Unknown connection')}</span>
+          <span class="chip ${group.authStatus === 'manual_required' ? 'warning' : group.authStatus === 'valid' ? 'good' : ''}">${esc(group.authStatus ?? 'Auth not checked')}</span>
+          <span class="muted small">${esc(group.authDetail ?? 'Authentication has not been checked yet.')}</span>
+        </div>
         <div class="grid grid-2" style="margin-top:12px">
           <div class="field">
             <label>Open Cloud API key ${group.hasApiKey ? '<span class="chip good">configured</span>' : '<span class="chip warning">missing</span>'}</label>
@@ -1467,6 +1478,11 @@ async function renderSettings() {
             <label>.ROBLOSECURITY ${group.hasCookie ? '<span class="chip good">configured</span>' : '<span class="chip">optional</span>'}</label>
             <input id="s-cookie" type="password" placeholder="${group.hasCookie ? '•••••••• (leave blank to keep)' : 'cookie for legacy audit/kicks'}" />
           </div>
+        </div>
+        <div class="field" style="margin-top:12px">
+          <label>Roblox OAuth refresh token ${group.hasOAuth ? '<span class="chip good">configured</span>' : '<span class="chip">optional</span>'}</label>
+          <input id="s-oauth" type="password" placeholder="${group.hasOAuth ? '•••••••• (leave blank to keep)' : 'paste OAuth refresh token'}" />
+          <span class="hint">OAuth refresh tokens rotate when used. Set ROBLOX_OAUTH_CLIENT_ID and ROBLOX_OAUTH_CLIENT_SECRET in the server environment. OAuth supports Open Cloud endpoints; legacy audit reads still require an API key or cookie.</span>
         </div>
         <div class="grid grid-2" style="margin-top:12px">
           <div class="field">
@@ -1482,6 +1498,7 @@ async function renderSettings() {
           <button class="btn btn-primary" id="s-save">Save</button>
           <button class="btn" id="s-test">Test credentials</button>
           ${group.hasApiKey ? '<button class="btn" id="s-remove-key">Remove Open Cloud key</button>' : ''}
+          ${group.hasOAuth ? '<button class="btn" id="s-remove-oauth">Remove OAuth token</button>' : ''}
           <button class="btn" id="s-testhook">Test webhook</button>
         </div>
         <div id="s-results" style="margin-top:14px"></div>
@@ -1544,6 +1561,7 @@ async function renderSettings() {
       };
       if ($('#s-key').value.trim()) body.apiKey = $('#s-key').value.trim();
       if ($('#s-cookie').value.trim()) body.cookie = $('#s-cookie').value.trim();
+      if ($('#s-oauth').value.trim()) body.oauthRefreshToken = $('#s-oauth').value.trim();
       try {
         await api(`/api/groups/${state.groupId}`, { method: 'PATCH', body });
         toast('Credentials saved', 'success');
@@ -1562,6 +1580,16 @@ async function renderSettings() {
         if (listedGroup) listedGroup.apiKey = null;
         toast('Key removed; protection monitoring is now alert-only', 'success');
         renderSettings();
+      } catch (err) { e.currentTarget.disabled = false; toast(err.message, 'error'); }
+    });
+
+    if (group.hasOAuth) $('#s-remove-oauth').addEventListener('click', async (e) => {
+      if (!confirm('Remove the saved OAuth refresh token for this group? Open Cloud operations will need a valid API key or a new OAuth authorization.')) return;
+      e.currentTarget.disabled = true;
+      try {
+        await api(`/api/groups/${group.id}`, { method: 'PATCH', body: { oauthRefreshToken: null } });
+        toast('OAuth authorization removed', 'success');
+        await renderSettings();
       } catch (err) { e.currentTarget.disabled = false; toast(err.message, 'error'); }
     });
 
