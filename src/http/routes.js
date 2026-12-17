@@ -706,10 +706,10 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
       groupId: group.id,
       source: 'member-sync',
       complete: !cursor,
-      roleCoverage: 'highest-visible-role',
+      roleCoverage: 'member-list-role-field',
       members: snapshotMembers,
       roles,
-      note: usedPublicFallback ? 'Snapshot captured using a public role fallback; private roles may be omitted.' : 'Stores the highest visible role from the member list; it does not enumerate every role on multi-role memberships.',
+      note: usedPublicFallback ? 'Snapshot captured using a public role fallback; private roles may be omitted.' : 'Stores the role field exposed by the member-list endpoint; it does not enumerate every role on multi-role memberships.',
     });
     sendJson(ctx.res, 200, {
       ok: true,
