@@ -175,10 +175,12 @@ export class Monitor {
         auditUsedCookieFallback ||= joinPage.authSource === 'cookie';
         joinEntries.push(...joinPage.entries);
       } catch (err) {
-        // An auth failure invalidates the whole batch. Do not import the
-        // unfiltered page when a required filtered page could not be verified.
-        if ([401, 403].includes(err.status)) throw err;
-        logger.debug(`Group ${group.id}: ${actionType} audit page unavailable (${err.message})`);
+        // Do not commit a partial audit batch if any required filtered page
+        // fails. The next poll retries the complete read before importing.
+        const wrapped = new Error(`${actionType} audit page failed: ${err.message}`);
+        wrapped.status = err.status;
+        wrapped.code = err.code;
+        throw wrapped;
       }
     }
     page.entries.push(...joinEntries);
