@@ -236,7 +236,6 @@ export const DEFAULT_POLICY = {
   rejoinKicked: false, // requires a .ROBLOSECURITY cookie on the group
   notifyWebhook: true,
   dryRun: false,
-  requireApprovalForBulkRoles: true,
   // Preventive join gate (see src/joinGateConfig.js). Disabled + dry-run by default.
   joinGate: { ...DEFAULT_JOIN_GATE },
 };
