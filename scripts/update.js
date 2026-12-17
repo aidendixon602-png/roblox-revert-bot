@@ -5,6 +5,7 @@ import path from 'node:path';
 import { execFileSync } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { Store } from '../src/db.js';
+import { config } from '../src/config.js';
 
 const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
 const stateFile = path.join(root, '.update-state.json');
@@ -67,7 +68,7 @@ async function install() {
   }
   git(['merge-base', '--is-ancestor', previousSha, targetSha]);
 
-  const dbFile = process.env.DB_FILE ?? path.join(root, 'data', 'revert-bot.db');
+  const dbFile = config.dbFile;
   let backup = null;
   if (dbFile !== ':memory:' && fs.existsSync(path.resolve(root, dbFile))) {
     const store = new Store(path.resolve(root, dbFile));
