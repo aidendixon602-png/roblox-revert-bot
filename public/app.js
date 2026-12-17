@@ -253,6 +253,7 @@ function openAddGroup() {
 // ---------------------------------------------------------------------------
 const ROUTES = {
   overview: { title: 'Overview', sub: 'Health, activity and recent alerts', render: renderOverview },
+  incidents: { title: 'Incident Center', sub: 'Correlated security events, response timelines, and resolution', render: renderIncidents },
   audit: { title: 'Audit log', sub: 'Every group action, revertible in one click', render: renderAudit },
   incident: { title: 'Raid recovery', sub: 'Review historical actions and restore roles in small batches', render: renderIncident },
   members: { title: 'Members', sub: 'Search, filter and act on group members', render: renderMembers },
@@ -1569,6 +1570,141 @@ async function renderSettings() {
       toast(err.message, 'error');
     }
   });
+}
+
+// ---------------------------------------------------------------------------
+// Incident Center
+// ---------------------------------------------------------------------------
+async function renderIncidents() {
+  const view = $('#view');
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading incidents…</div>';
+  const params = new URLSearchParams();
+  if (state.groupId) params.set('groupId', state.groupId);
+  const [data, statusFilter, severityFilter] = await Promise.all([
+    api('/api/incidents' + (params.toString() ? '?' + params.toString() : '')),
+    Promise.resolve(''),
+    Promise.resolve(''),
+  ]);
+  const incidents = data.incidents ?? [];
+  view.innerHTML = `
+    <div class="row-between" style="margin-bottom:14px;gap:12px;flex-wrap:wrap">
+      <div class="muted small">${data.total} incident(s) recorded for the selected scope.</div>
+      <div class="row">
+        <select id="incident-status-filter">
+          <option value="">All statuses</option><option value="open">Open</option><option value="investigating">Investigating</option><option value="contained">Contained</option><option value="resolved">Resolved</option><option value="false_positive">False positive</option>
+        </select>
+        <select id="incident-severity-filter">
+          <option value="">All severity</option><option value="critical">Critical</option><option value="warning">Warning</option><option value="info">Info</option>
+        </select>
+      </div>
+    </div>
+    <div class="card">
+      <div class="table-wrap">
+        <table>
+          <thead><tr><th>Incident</th><th>Group</th><th>Severity</th><th>Status</th><th>Last activity</th><th></th></tr></thead>
+          <tbody id="incident-table-body">
+            ${incidents.length ? incidents.map((incident) => `
+              <tr>
+                <td><strong>#${incident.id} · ${esc(incident.title)}</strong><div class="muted small">${incident.actor_id ? 'Actor ' + esc(incident.actor_id) : 'Group activity'}${incident.target_id ? ' · Target ' + esc(incident.target_id) : ''}</div></td>
+                <td>${esc(incident.group_name ?? 'Group ' + incident.group_id)}</td>
+                <td><span class="chip ${incident.severity === 'critical' ? 'bad' : incident.severity === 'warning' ? 'warning' : ''}">${esc(incident.severity)}</span></td>
+                <td><span class="chip ${['resolved','false_positive'].includes(incident.status) ? 'good' : ''}">${esc(incident.status.replaceAll('_',' '))}</span></td>
+                <td class="small muted">${timeAgo(incident.last_seen)}</td>
+                <td><button class="btn btn-sm incident-open" data-id="${incident.id}">Review</button></td>
+              </tr>`).join('') : '<tr><td colspan="6"><div class="empty">No incidents yet. New detections will be grouped here automatically.</div></td></tr>'}
+          </tbody>
+        </table>
+      </div>
+    </div>
+  `;
+
+  const applyFilters = () => {
+    const status = $('#incident-status-filter').value;
+    const severity = $('#incident-severity-filter').value;
+    $('#incident-table-body tr').forEach((row) => {
+      const text = row.textContent.toLowerCase();
+      const statusOk = !status || text.includes(status.replaceAll('_', ' '));
+      const severityOk = !severity || text.includes(severity);
+      row.classList.toggle('hidden', !statusOk || !severityOk);
+    });
+  };
+  $('#incident-status-filter').addEventListener('change', applyFilters);
+  $('#incident-severity-filter').addEventListener('change', applyFilters);
+  $('.incident-open').forEach((button) => button.addEventListener('click', () => openIncidentDetail(Number(button.dataset.id))));
+}
+
+async function openIncidentDetail(id) {
+  try {
+    const data = await api('/api/incidents/' + id);
+    const incident = data.incident;
+    const canManage = ['owner', 'administrator'].includes(state.user?.role);
+    openModal({
+      title: 'Incident #' + incident.id,
+      bodyHtml: `
+        <div class="row-between" style="gap:8px;flex-wrap:wrap">
+          <span class="chip ${incident.severity === 'critical' ? 'bad' : incident.severity === 'warning' ? 'warning' : ''}">${esc(incident.severity)}</span>
+          <span class="chip">${esc(incident.status.replaceAll('_',' '))}</span>
+        </div>
+        <h3 style="margin-top:12px">${esc(incident.title)}</h3>
+        <p class="muted small">${esc(incident.group_name ?? 'Group ' + incident.group_id)} · First seen ${esc(fmtDateTime(incident.first_seen))} · Last seen ${esc(fmtDateTime(incident.last_seen))}</p>
+        <div class="card" style="margin-top:12px">
+          <div class="small">${esc(incident.detail ?? 'No additional detail.')}</div>
+          <div class="muted small" style="margin-top:8px">${incident.actor_id ? 'Actor ID: ' + esc(incident.actor_id) : ''}${incident.target_id ? ' · Target ID: ' + esc(incident.target_id) : ''}</div>
+          ${incident.assigned_username ? '<div class="muted small" style="margin-top:6px">Assigned to ' + esc(incident.assigned_username) + '</div>' : ''}
+        </div>
+        ${canManage ? `
+          <div class="field" style="margin-top:12px">
+            <label>Incident status</label>
+            <select id="incident-detail-status">
+              <option value="open" ${incident.status === 'open' ? 'selected' : ''}>Open</option>
+              <option value="investigating" ${incident.status === 'investigating' ? 'selected' : ''}>Investigating</option>
+              <option value="contained" ${incident.status === 'contained' ? 'selected' : ''}>Contained</option>
+              <option value="resolved" ${incident.status === 'resolved' ? 'selected' : ''}>Resolved</option>
+              <option value="false_positive" ${incident.status === 'false_positive' ? 'selected' : ''}>False positive</option>
+            </select>
+          </div>
+          <div class="field"><label>Resolution summary</label><textarea id="incident-resolution" rows="3" maxlength="2000" placeholder="Record how the incident was handled…">${esc(incident.resolution ?? '')}</textarea></div>
+        ` : (incident.resolution ? '<div class="card" style="margin-top:12px"><strong>Resolution</strong><p class="small">' + esc(incident.resolution) + '</p></div>' : '')}
+        <div style="margin-top:16px"><h4>Timeline</h4>
+          <div class="stack" style="margin-top:8px;gap:8px">
+            ${data.events.map((event) => `
+              <div style="border-left:2px solid var(--line);padding:4px 0 6px 12px">
+                <div class="row-between"><strong class="small">${esc(event.event_type.replaceAll('_',' '))}</strong><span class="muted small">${timeAgo(event.created_at)}</span></div>
+                <p class="small muted" style="margin:4px 0 0">${esc(event.detail ?? '')}</p>
+                ${event.action_id ? '<span class="muted small">Audit action #' + esc(event.action_id) + '</span>' : ''}
+              </div>`).join('')}
+          </div>
+        </div>
+        ${canManage ? `
+          <div class="field" style="margin-top:16px"><label>Add responder note</label><textarea id="incident-note" rows="3" maxlength="2000" placeholder="Document an investigation step or finding…"></textarea></div>
+        ` : ''}
+      `,
+      footerHtml: `
+        <button class="btn" data-close-modal>Close</button>
+        ${canManage ? '<button class="btn" id="incident-save">Save incident</button><button class="btn btn-primary" id="incident-add-note">Add note</button>' : ''}
+      `,
+      onMount: () => {
+        $('[data-close-modal]', $('#modal-root')).forEach((el) => el.addEventListener('click', closeModal));
+        if (!canManage) return;
+        $('#incident-save').addEventListener('click', async () => {
+          try {
+            await api('/api/incidents/' + id, { method: 'PATCH', body: { status: $('#incident-detail-status').value, resolution: $('#incident-resolution').value } });
+            toast('Incident updated', 'success');
+            closeModal();
+            renderIncidents();
+          } catch (err) { toast(err.message, 'error'); }
+        });
+        $('#incident-add-note').addEventListener('click', async () => {
+          try {
+            await api('/api/incidents/' + id + '/notes', { method: 'POST', body: { note: $('#incident-note').value } });
+            toast('Responder note added', 'success');
+            closeModal();
+            openIncidentDetail(id);
+          } catch (err) { toast(err.message, 'error'); }
+        });
+      },
+    });
+  } catch (err) { toast(err.message, 'error'); }
 }
 
 // ---------------------------------------------------------------------------
