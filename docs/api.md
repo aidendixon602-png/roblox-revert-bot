@@ -130,3 +130,14 @@ node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
 ```
 
 When configured, existing plaintext API keys and cookies are migrated automatically and future credential writes use AES-256-GCM. Store the key outside the repository and preserve it securely with backups. An encrypted database cannot decrypt those credentials without the original key. Deployments without the setting continue to read legacy plaintext values for compatibility.
+
+
+## Group snapshots
+
+A group sync now saves a snapshot of the member records returned by the member-list endpoint. The sync response includes `snapshotId` and `snapshotComplete`. A snapshot is complete only when the sync reaches the end of the member-list cursor; a page-limited sync is saved as partial.
+
+- `GET /api/groups/:id/snapshots` lists saved snapshots for the selected group.
+- `GET /api/groups/:id/snapshots/:snapshotId` returns the recorded snapshot and its role/member rows.
+- `GET /api/groups/:id/snapshots/compare?from=1&to=2` compares two snapshots and reports added members, removed members, changed visible role fields, and unchanged members.
+
+Snapshot identity is numeric Roblox user ID. Usernames are display metadata. The member-list endpoint exposes a role field but does not enumerate every role on multi-role memberships. Therefore, these snapshots are suitable for historical comparison of the returned member-list data, not as a complete multi-role restoration source. Partial snapshots must not be interpreted as complete group membership. Additive snapshot restoration is not yet included.
