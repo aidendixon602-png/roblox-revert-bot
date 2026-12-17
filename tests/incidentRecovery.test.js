@@ -59,6 +59,8 @@ test('historic pages are read without writes and previews require explicit selec
   assert.equal(res.status, 200);
   const first = await res.json();
   assert.equal(first.entries.length, 100);
+  assert.equal(first.fetchedCount, 100);
+  assert.equal(first.newlyArchivedCount, 100);
   assert.equal(first.hasNext, true);
   assert.equal(mock.state.assignCalls.length, 0);
   const url = `${root}/${first.token}`;
@@ -67,6 +69,7 @@ test('historic pages are read without writes and previews require explicit selec
   assert.equal((await call(`${url}/preview`, { roleId: 3, indexes: [100] })).status, 400);
   const next = await (await call(`${url}/next`, {})).json();
   assert.equal(next.entries.length, 1);
+  assert.equal(next.newlyArchivedCount, 1);
   assert.equal(next.entries[0].targetId, 2);
   assert.equal(next.hasNext, false);
   assert.equal(mock.state.assignCalls.length, 0);
@@ -125,7 +128,9 @@ test('fetched pages are durably archived without becoming live monitor actions',
   assert.equal(first.rows[0].actor_id, 10);
   assert.ok(first.rows[0].details);
   const total = first.total;
-  await call(`${root}/search`, { actorId: 10, since, until });
+  const repeated = await (await call(`${root}/search`, { actorId: 10, since, until })).json();
+  assert.equal(repeated.newlyArchivedCount, 0, 're-fetching the same page reports zero new archive records');
+  assert.equal(repeated.fetchedCount, 100, 'the API can still return the same newest page for a new search');
   assert.equal((await (await get(`${root}/archive?limit=1`)).json()).total, total, 're-fetching does not duplicate entries');
   assert.equal(app.store.listActions(555, { limit: 1 }).total, liveCount, 'historical reads never enter live actions');
   const { Store } = await import('../src/db.js');
