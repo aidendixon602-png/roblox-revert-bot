@@ -178,7 +178,7 @@ Requirements:
 
 ## Release 1.5: Security, reliability, and operations
 
-**Status:** A read-only diagnostics endpoint and dashboard page are implemented, including SQLite quick-check, monitor status, configured group connection metadata, and encryption-key status. Owner-triggered SQLite backups with integrity verification and retention are also implemented. Scoped, hashed, revocable API tokens with group allowlists, read/write scopes, and expiry are implemented. Scheduled backups, restore validation, and advanced delivery diagnostics remain planned.
+**Status:** A read-only diagnostics endpoint and dashboard page are implemented, including SQLite quick-check, monitor status, configured group connection metadata, and encryption-key status. Owner-triggered and scheduled SQLite backups with integrity verification and retention are implemented. Scoped, hashed, revocable API tokens with group allowlists, read/write scopes, and expiry are implemented. Restore validation and advanced delivery diagnostics remain planned.
 
 ### Credential protection
 
