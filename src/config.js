@@ -34,6 +34,10 @@ export const config = {
   pollIntervalSeconds: Number(process.env.POLL_INTERVAL_SECONDS ?? 20),
   backupIntervalHours: Math.max(0, Number(process.env.BACKUP_INTERVAL_HOURS ?? 24) || 0),
   backupRetention: Math.max(1, Math.min(100, Math.trunc(Number(process.env.BACKUP_RETENTION ?? 10) || 10))),
+  robloxOAuthClientId: process.env.ROBLOX_OAUTH_CLIENT_ID ?? null,
+  robloxOAuthClientSecret: process.env.ROBLOX_OAUTH_CLIENT_SECRET ?? null,
+  auditPagesPerPoll: Math.max(1, Math.min(20, Math.trunc(Number(process.env.AUDIT_PAGES_PER_POLL ?? 5) || 5))),
+  pollBackoffMaxMinutes: Math.max(5, Math.min(240, Math.trunc(Number(process.env.POLL_BACKOFF_MAX_MINUTES ?? 60) || 60)),
   adminUser: process.env.ADMIN_USER ?? 'admin',
   adminPassword: process.env.ADMIN_PASSWORD ?? null,
   sessionSecret:
