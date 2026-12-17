@@ -112,6 +112,31 @@ CREATE TABLE IF NOT EXISTS audit_sync_state (
   PRIMARY KEY (group_id, stream)
 );
 
+CREATE TABLE IF NOT EXISTS member_sync_state (
+  group_id INTEGER PRIMARY KEY,
+  sync_id TEXT NOT NULL,
+  cursor TEXT,
+  roles_json TEXT NOT NULL,
+  used_public_fallback INTEGER NOT NULL DEFAULT 0,
+  page_count INTEGER NOT NULL DEFAULT 0,
+  started_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS member_sync_staging (
+  group_id INTEGER NOT NULL,
+  sync_id TEXT NOT NULL,
+  user_id INTEGER NOT NULL,
+  username TEXT,
+  display_name TEXT,
+  role_id INTEGER,
+  role_name TEXT,
+  rank INTEGER,
+  joined_at TEXT,
+  PRIMARY KEY (group_id, sync_id, user_id)
+);
+
+
 -- Read-only archive of fetched historical pages. Kept separate from actions so
 -- importing history cannot trigger the live monitor or automatic reverts.
 CREATE TABLE IF NOT EXISTS incident_archive (
@@ -350,6 +375,8 @@ export class Store {
     this.ensureColumn('groups', 'poll_failure_count', 'INTEGER NOT NULL DEFAULT 0');
     this.ensureColumn('groups', 'next_poll_at', 'TEXT');
     this.ensureColumn('groups', 'last_log_at', 'TEXT');
+    this.ensureColumn('groups', 'last_full_sync_at', 'TEXT');
+    this.ensureColumn('groups', 'last_member_sync_at', 'TEXT');
     this.ensureColumn('actions', 'fingerprint', 'TEXT');
     this.ensureColumn('actions', 'processed_at', 'TEXT');
     this.ensureColumn('actions', 'processing_error', 'TEXT');
@@ -922,6 +949,8 @@ export class Store {
       pollFailureCount: 'poll_failure_count',
       nextPollAt: 'next_poll_at',
       lastLogAt: 'last_log_at',
+      lastFullSyncAt: 'last_full_sync_at',
+      lastMemberSyncAt: 'last_member_sync_at',
     };
     const parts = [];
     const args = [];
@@ -989,10 +1018,110 @@ export class Store {
     this.db.prepare('DELETE FROM incident_events WHERE incident_id IN (SELECT id FROM incidents WHERE group_id = ?)').run(numeric);
     this.db.prepare('DELETE FROM group_snapshot_members WHERE snapshot_id IN (SELECT id FROM group_snapshots WHERE group_id = ?)').run(numeric);
     this.db.prepare('DELETE FROM group_snapshot_roles WHERE snapshot_id IN (SELECT id FROM group_snapshots WHERE group_id = ?)').run(numeric);
+    this.db.prepare('DELETE FROM member_sync_staging WHERE group_id = ?').run(numeric);
+    this.db.prepare('DELETE FROM member_sync_state WHERE group_id = ?').run(numeric);
     for (const table of ['roles', 'members', 'actions', 'alerts', 'reverts', 'recovery', 'incident_archive', 'incidents', 'approvals', 'group_snapshots']) {
       this.db.prepare(`DELETE FROM ${table} WHERE group_id = ?`).run(numeric);
     }
     this.db.prepare('DELETE FROM settings WHERE key = ?').run(`incident.draft.${numeric}`);
+  }
+
+  // ---------- resumable member sync staging ----------
+  getMemberSyncState(groupId) {
+    const row = this.db.prepare('SELECT * FROM member_sync_state WHERE group_id = ?').get(Number(groupId));
+    return row ? { ...row, roles: safeJsonParse(row.roles_json, []) } : null;
+  }
+
+  startMemberSync(groupId, roles, usedPublicFallback = false) {
+    const existing = this.getMemberSyncState(groupId);
+    if (existing) return existing;
+    const syncId = createHash('sha256')
+      .update(String(groupId) + ':' + nowIso() + ':' + Math.random())
+      .digest('hex').slice(0, 24);
+    const ts = nowIso();
+    this.db.prepare(
+      'INSERT INTO member_sync_state (group_id, sync_id, cursor, roles_json, used_public_fallback, page_count, started_at, updated_at) VALUES (?, ?, NULL, ?, ?, 0, ?, ?)',
+    ).run(Number(groupId), syncId, JSON.stringify(roles), usedPublicFallback ? 1 : 0, ts, ts);
+    return this.getMemberSyncState(groupId);
+  }
+
+  stageMemberSyncPage(groupId, syncId, members, nextCursor) {
+    const db = this.db;
+    const ts = nowIso();
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const current = db.prepare('SELECT sync_id, page_count FROM member_sync_state WHERE group_id = ?').get(Number(groupId));
+      if (!current || current.sync_id !== String(syncId)) throw new Error('Member sync session changed; page was not committed');
+      const put = db.prepare(
+        'INSERT INTO member_sync_staging (group_id, sync_id, user_id, username, display_name, role_id, role_name, rank, joined_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?) ON CONFLICT(group_id, sync_id, user_id) DO UPDATE SET username = excluded.username, display_name = excluded.display_name, role_id = excluded.role_id, role_name = excluded.role_name, rank = excluded.rank, joined_at = COALESCE(excluded.joined_at, member_sync_staging.joined_at)',
+      );
+      for (const member of members) {
+        const id = Number(member.userId);
+        if (!Number.isSafeInteger(id) || id <= 0) throw new Error('Member sync returned an invalid user ID; page was not committed');
+        put.run(Number(groupId), String(syncId), id, member.username ?? null, member.displayName ?? null, member.roleId ?? null, member.roleName ?? null, member.rank ?? null, member.joinedAt ?? null);
+      }
+      db.prepare('UPDATE member_sync_state SET cursor = ?, page_count = ?, updated_at = ? WHERE group_id = ? AND sync_id = ?')
+        .run(nextCursor ?? null, Number(current.page_count) + 1, ts, Number(groupId), String(syncId));
+      db.exec('COMMIT');
+      return this.getMemberSyncState(groupId);
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  commitMemberSync(groupId) {
+    const db = this.db;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const state = this.getMemberSyncState(groupId);
+      if (!state) throw new Error('No active member sync');
+      if (state.cursor) throw new Error('Member sync is incomplete and cannot be published');
+      const rows = db.prepare(
+        'SELECT user_id AS userId, username, display_name AS displayName, role_id AS roleId, role_name AS roleName, rank, joined_at AS joinedAt FROM member_sync_staging WHERE group_id = ? AND sync_id = ? ORDER BY user_id',
+      ).all(Number(groupId), state.sync_id);
+      if (!rows.length && Number(state.page_count) > 0) throw new Error('Member sync returned no records; refusing to publish an empty cache without review');
+      if (!state.used_public_fallback) this.replaceRoles(groupId, state.roles);
+      this.upsertMembers(groupId, rows);
+
+      const ts = nowIso();
+      const snapshotResult = db.prepare(
+        'INSERT INTO group_snapshots (group_id, source, complete, role_coverage, member_count, role_count, note, created_at) VALUES (?, ?, 1, ?, ?, ?, ?, ?)',
+      ).run(Number(groupId), 'background-member-sync', 'member-list-role-field', rows.length, state.roles.length,
+        state.used_public_fallback ? 'Background sync used public-role fallback; private roles may be omitted.' : 'Complete resumable sync. Stores the member-list role field, not every role on multi-role memberships.', ts);
+      const snapshotId = Number(snapshotResult.lastInsertRowid);
+      const addRole = db.prepare('INSERT OR REPLACE INTO group_snapshot_roles (snapshot_id, role_id, name, rank) VALUES (?, ?, ?, ?)');
+      for (const role of state.roles) {
+        const roleId = Number(role.id ?? role.roleId);
+        if (Number.isSafeInteger(roleId) && roleId > 0) addRole.run(snapshotId, roleId, String(role.name ?? 'Unknown role'), Number(role.rank) || 0);
+      }
+      const addMember = db.prepare(
+        'INSERT OR REPLACE INTO group_snapshot_members (snapshot_id, user_id, username, display_name, role_id, role_name, rank) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      );
+      for (const member of rows) addMember.run(snapshotId, member.userId, member.username, member.displayName, member.roleId, member.roleName, member.rank);
+      db.prepare('DELETE FROM member_sync_staging WHERE group_id = ? AND sync_id = ?').run(Number(groupId), state.sync_id);
+      db.prepare('DELETE FROM member_sync_state WHERE group_id = ? AND sync_id = ?').run(Number(groupId), state.sync_id);
+      db.prepare('UPDATE groups SET last_full_sync_at = ?, last_member_sync_at = ?, last_sync_status = ?, last_sync_detail = ?, updated_at = ? WHERE id = ?')
+        .run(ts, ts, 'complete', 'Background member sync published ' + rows.length + ' members across ' + state.page_count + ' page(s).', ts, Number(groupId));
+      db.exec('COMMIT');
+      return { snapshot: this.getGroupSnapshotSummary(snapshotId), memberCount: rows.length, pageCount: state.page_count, usedPublicFallback: Boolean(state.used_public_fallback) };
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  abortMemberSync(groupId) {
+    const db = this.db;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      db.prepare('DELETE FROM member_sync_staging WHERE group_id = ?').run(Number(groupId));
+      db.prepare('DELETE FROM member_sync_state WHERE group_id = ?').run(Number(groupId));
+      db.exec('COMMIT');
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
   }
 
   // ---------- roles ----------
@@ -1421,6 +1550,8 @@ function hydrateGroup(row) {
     pollFailureCount: Number(row.poll_failure_count ?? 0),
     nextPollAt: row.next_poll_at ?? null,
     lastLogAt: row.last_log_at ?? null,
+    lastFullSyncAt: row.last_full_sync_at ?? null,
+    lastMemberSyncAt: row.last_member_sync_at ?? null,
     enabled: Boolean(row.enabled),
     policy: { ...DEFAULT_POLICY, ...(safeJsonParse(row.policy, {}) ?? {}) },
     lastPolledAt: row.last_polled_at,
