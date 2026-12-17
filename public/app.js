@@ -1614,7 +1614,7 @@ async function renderApprovals() {
         <form id="approval-create" style="margin-top:12px">
           <div class="grid grid-2">
             <div class="field"><label>Operation</label><select name="operation"><option value="add">Add a role to members</option><option value="remove">Remove a role from members</option><option value="rank">Set a member's rank (may replace other roles)</option><option value="kick">Kick members</option></select></div>
-            <div class="field"><label>Role ID <span class="muted">(for add/remove)</span></label><input name="roleId" type="number" min="1" placeholder="Roblox group role ID" /></div>
+            <div class="field"><label>Role ID <span class="muted">(for add/remove/set-rank)</span></label><input name="roleId" type="number" min="1" placeholder="Roblox group role ID" /></div>
           </div>
           <div class="field"><label>Members</label><textarea name="users" rows="4" placeholder="Enter Roblox user IDs or usernames, one per line or comma-separated" required></textarea></div>
           <div class="row"><button class="btn btn-primary" type="submit">Submit for approval</button><span class="muted small">Up to 25 add/remove operations, 100 set-rank operations, or 50 kicks per request.</span></div>
@@ -1636,6 +1636,7 @@ async function renderApprovals() {
               </div>
               <div class="muted small" style="margin-top:8px">${users.length} target(s) · ${approval.operation === 'kick' ? 'Member removal' : 'Role ID ' + esc(approval.payload?.roleId)} · Expires ${timeAgo(approval.expires_at)}</div>
               <div class="small" style="margin-top:8px">Targets: ${targets.filter((entry) => entry.ready).map((entry) => esc(entry.username ?? entry.userId)).join(', ') || users.map(esc).join(', ')}</div>
+              ${approval.preview?.warning ? '<div class="warn-box small" style="margin-top:8px">' + esc(approval.preview.warning) + '</div>' : ''}
               ${notes.length ? '<div class="warn-box small" style="margin-top:8px">Some submitted entries were skipped during the original preview.</div>' : ''}
               ${approval.approver_username ? '<div class="muted small" style="margin-top:6px">Reviewed by ' + esc(approval.approver_username) + (approval.decision_note ? ' · ' + esc(approval.decision_note) : '') + '</div>' : ''}
               ${approval.result?.results ? '<div class="muted small" style="margin-top:6px">Results: ' + approval.result.results.map((result) => esc(result.username ?? result.userId) + ' ' + esc(result.status ?? (result.ok ? 'success' : 'failed'))).join(' · ') + '</div>' : ''}
