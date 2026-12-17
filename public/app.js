@@ -134,11 +134,30 @@ async function boot() {
     return;
   }
   state.user = me.user;
+  applyNavigationAccess();
   $('#login-view').classList.add('hidden');
   $('#app-view').classList.remove('hidden');
   await loadGroups();
   await refreshBadge();
   route();
+}
+
+function applyNavigationAccess() {
+  const role = state.user?.role;
+  const isOwner = role === 'owner';
+  const isAdministrator = isOwner || role === 'administrator';
+  const hidden = {
+    access: !isOwner,
+    settings: !isAdministrator,
+    ranking: !isAdministrator,
+    protection: !isAdministrator,
+    joingate: !isAdministrator,
+  };
+  for (const [page, shouldHide] of Object.entries(hidden)) {
+    const link = document.querySelector('[data-nav="' + page + '"]');
+    if (link) link.classList.toggle('hidden', shouldHide);
+  }
+  $('#panic-btn').classList.toggle('hidden', !isAdministrator);
 }
 
 function showLogin() {
