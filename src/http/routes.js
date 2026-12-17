@@ -6,7 +6,7 @@ import {
   setSessionCookie,
   clearSessionCookie,
   getSession,
-  authenticated,
+  requireAuth,
   requireOwner,
   csrfGuard,
   changePassword,
