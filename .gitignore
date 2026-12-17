@@ -8,3 +8,7 @@ data/*.db-shm
 !.env.example
 *.log
 .DS_Store
+
+# Local release updater state
+.update-state.json
+.update-state.json.tmp
