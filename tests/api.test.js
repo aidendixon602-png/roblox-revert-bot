@@ -164,3 +164,64 @@ test('dashboard HTML is served', async () => {
   const html = await res.text();
   assert.match(html, /Revert Bot/);
 });
+
+
+test('owner can create accounts and role permissions are enforced server-side', async () => {
+  const ownerCookie = await loginCookie();
+  const created = await call('/api/admin/users', {
+    method: 'POST',
+    body: { username: 'audit.viewer', password: 'temporary-password-123', role: 'auditor' },
+    cookie: ownerCookie,
+  });
+  assert.equal(created.res.status, 201);
+  assert.equal(created.data.account.role, 'auditor');
+  assert.equal(Object.hasOwn(created.data.account, 'password_hash'), false);
+
+  const staffLogin = await fetch(`${base}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'audit.viewer', password: 'temporary-password-123' }),
+  });
+  assert.equal(staffLogin.status, 200);
+  let staffCookie = staffLogin.headers.get('set-cookie').split(';')[0];
+
+  const overview = await call('/api/overview', { cookie: staffCookie });
+  assert.equal(overview.res.status, 200);
+
+  const settings = await call('/api/settings', { cookie: staffCookie });
+  assert.equal(settings.res.status, 403);
+
+  const createGroup = await call('/api/groups', {
+    method: 'POST',
+    body: { groupId: 54321, name: 'Must Not Be Created' },
+    cookie: staffCookie,
+  });
+  assert.equal(createGroup.res.status, 403);
+
+  const changed = await call('/api/admin/users/' + created.data.account.id, {
+    method: 'PATCH',
+    body: { role: 'moderator' },
+    cookie: ownerCookie,
+  });
+  assert.equal(changed.res.status, 200);
+  assert.equal(changed.data.account.role, 'moderator');
+
+  const accessControl = await call('/api/admin/users', { cookie: staffCookie });
+  assert.equal(accessControl.res.status, 403);
+
+  const disabled = await call('/api/admin/users/' + created.data.account.id, {
+    method: 'PATCH',
+    body: { active: false },
+    cookie: ownerCookie,
+  });
+  assert.equal(disabled.res.status, 200);
+  assert.equal(disabled.data.account.active, false);
+
+  const blocked = await call('/api/overview', { cookie: staffCookie });
+  assert.equal(blocked.res.status, 401);
+
+  const events = await call('/api/admin/access-log?limit=20', { cookie: ownerCookie });
+  assert.equal(events.res.status, 200);
+  assert.ok(events.data.events.some((event) => event.action === 'account.created'));
+  assert.ok(events.data.events.some((event) => event.action === 'account.deactivated'));
+});
