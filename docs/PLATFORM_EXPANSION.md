@@ -178,7 +178,7 @@ Requirements:
 
 ## Release 1.5: Security, reliability, and operations
 
-**Status:** A read-only diagnostics endpoint and dashboard page are implemented, including SQLite quick-check, monitor status, configured group connection metadata, and encryption-key status. Scheduled backups, restore validation, scoped API tokens, and advanced delivery diagnostics remain planned.
+**Status:** A read-only diagnostics endpoint and dashboard page are implemented, including SQLite quick-check, monitor status, configured group connection metadata, and encryption-key status. Owner-triggered SQLite backups with integrity verification and retention are also implemented. Scheduled backups, restore validation, scoped API tokens, and advanced delivery diagnostics remain planned.
 
 ### Credential protection
 
