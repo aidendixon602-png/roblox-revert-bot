@@ -36,6 +36,7 @@ run yourself.
 | **Protection policy** | Per-group thresholds, trusted actors, watch list, dry-run mode, auto-revert on/off. |
 | **Recovery queue** | Members removed during a raid are tracked so you can put them back. |
 | **Group snapshots** | Captures member-sync history, labels incomplete syncs, and compares added, removed, and changed visible role assignments. |
+| **Diagnostics** | Reports monitor health, per-group connection status, database integrity, cache counts, and credential-encryption configuration. |
 | **Multi-user access control** | Separate Owner, Administrator, Moderator, and Auditor accounts with server-enforced permissions and an access history. |
 | **Incident Center** | Correlates repeated detections into persistent incidents with timelines, responder notes, and resolution states. |
 | **Staff activity** | Audit-backed summaries of staff actions, rank changes, removals, flagged events, and reverts. |
@@ -224,7 +225,7 @@ Bulk additive role changes, bulk set-rank, and bulk kicks must be submitted to t
 
 ## Platform expansion plan
 
-The remaining staged plan, including additive snapshot restoration, richer multi-role member profiles, scoped API tokens, automated backups, diagnostics, and a Discord companion, is maintained in [docs/PLATFORM_EXPANSION.md](docs/PLATFORM_EXPANSION.md). Features not shown in the current dashboard should be treated as planned, not available.
+The remaining staged plan, including additive snapshot restoration, richer multi-role member profiles, scoped API tokens, automated backups, and a Discord companion, is maintained in [docs/PLATFORM_EXPANSION.md](docs/PLATFORM_EXPANSION.md). Features not shown in the current dashboard should be treated as planned, not available.
 
 ## Configuration
 
@@ -274,6 +275,7 @@ over dashboard password changes when the bot restarts.
 - State-changing requests are rejected when the `Origin` header doesn't match the host.
 - Credentials (API key, cookie) are never returned to the browser — the API masks them.
 - The shared bot API token is visible and rotatable only by the Owner account. Administrators can use group settings without seeing that token.
+- The Diagnostics page exposes database integrity and connection metadata, but never returns Roblox credential values.
 - Set `CREDENTIAL_ENCRYPTION_KEY` to encrypt saved Roblox API keys and session cookies at rest with AES-256-GCM. On startup, existing plaintext credentials are migrated automatically. Keep the key outside the repository and with secure backups; without it, legacy credentials remain plaintext.
 - The dashboard has no third-party scripts, CDNs, or fonts. It is fully self-contained.
 - Run behind HTTPS (a reverse proxy) if exposed to the internet, and set `COOKIE_SECURE=1`.
