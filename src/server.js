@@ -7,6 +7,7 @@ import { config } from './config.js';
 import { Store } from './db.js';
 import { Monitor } from './monitor.js';
 import { JoinGateHost } from './joinGateHost.js';
+import { BackupScheduler } from './backupScheduler.js';
 import { buildRoutes } from './http/routes.js';
 import { Router, HttpError, sendJson, sendText } from './http/router.js';
 import { ensureAdminCredentials } from './http/auth.js';
@@ -88,6 +89,7 @@ async function serveFile(ctx, rel) {
 
 export function startServer({ port = config.port, host = config.host, dbFile } = {}) {
   const { store, monitor, joinGate, app } = createApp({ dbFile });
+  const backupScheduler = new BackupScheduler({ store, intervalHours: config.backupIntervalHours, retention: config.backupRetention, logger });
 
   const server = http.createServer(async (req, res) => {
     const started = Date.now();
@@ -118,13 +120,14 @@ export function startServer({ port = config.port, host = config.host, dbFile } =
   const savedPollInterval = Number(store.getSetting('monitor.poll_interval_seconds'));
   monitor.start(Number.isFinite(savedPollInterval) && savedPollInterval >= 10 ? savedPollInterval : config.pollIntervalSeconds);
   joinGate.start();
+  backupScheduler.start();
 
   return new Promise((resolve) => {
     server.listen(port, host, () => {
       const addr = server.address();
       logger.info(`Revert Bot dashboard listening on http://${host}:${addr.port}`);
       if (config.demo) logger.info('Running with DEMO=1 (no live Roblox credentials required).');
-      resolve({ server, store, monitor, joinGate, port: addr.port });
+      resolve({ server, store, monitor, joinGate, backupScheduler, port: addr.port });
     });
   });
 }
@@ -137,6 +140,7 @@ if (isMain) {
       logger.info(`${signal} received, shutting down`);
       monitor.stop();
       joinGate.stop();
+      backupScheduler.stop();
       store.close();
       process.exit(0);
     };
