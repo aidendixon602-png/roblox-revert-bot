@@ -941,13 +941,13 @@ async function renderMembers() {
 
 async function openMemberProfile(userId, name) {
   try {
-    const data = await api(\`/api/groups/${state.groupId}/members/${userId}/roles\`);
+    const data = await api(`/api/groups/${state.groupId}/members/${userId}/roles`);
     const roleRows = data.rolesListReturned
       ? data.roles
       : (data.highestRole ? [data.highestRole] : []);
     openModal({
       title: 'Member profile',
-      bodyHtml: \`
+      bodyHtml: `
         <div class="row-between" style="gap:12px;flex-wrap:wrap">
           <h3>${esc(name ?? 'Roblox member')}</h3>
           <span class="chip">${data.rolesListReturned ? 'Roles returned by Open Cloud' : 'Role list unavailable'}</span>
@@ -961,15 +961,15 @@ async function openMemberProfile(userId, name) {
         <div style="margin-top:16px">
           <h4>Group roles</h4>
           <div class="stack" style="margin-top:8px;gap:8px">
-            ${roleRows.length ? roleRows.map((role) => \`
+            ${roleRows.length ? roleRows.map((role) => `
               <div class="row-between" style="padding:8px 0;border-bottom:1px solid var(--line)">
                 <div><strong>${esc(role.name ?? 'Role ' + role.id)}</strong><div class="muted small">Role ID ${esc(role.id)}</div></div>
                 <span class="tag-rank">${role.rank === null ? 'Rank unavailable' : 'Rank ' + esc(role.rank)}</span>
-              </div>\`).join('') : '<div class="empty">Roblox did not return a role list for this member.</div>'}
+              </div>`).join('') : '<div class="empty">Roblox did not return a role list for this member.</div>'}
           </div>
         </div>
         ${!data.rolesListReturned ? '<div class="warn-box" style="margin-top:12px">Open Cloud did not include the full roles array. This view cannot confirm that the member has no additional roles.</div>' : ''}
-      \`,
+      `,
       footerHtml: '<button class="btn" data-close-modal>Close</button>',
       onMount: () => {
         $('[data-close-modal]', $('#modal-root')).forEach((el) => el.addEventListener('click', closeModal));
