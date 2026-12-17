@@ -93,6 +93,13 @@ export function logout(token) {
   sess.delete(token);
 }
 
+export function revokeAccountSessions(accountId) {
+  const id = Number(accountId);
+  for (const [token, record] of sess) {
+    if (Number(record.accountId) === id) sess.delete(token);
+  }
+}
+
 export function setSessionCookie(res, token) {
   const parts = [
     `${SESSION_COOKIE}=${token}`,
@@ -149,6 +156,7 @@ function requiredPermission(method, pathname) {
   if (path === '/api/groups' && method !== 'GET') return 'manage_groups';
   if (/^\/api\/groups\/\d+$/.test(path) && method !== 'GET') return 'manage_groups';
   if (/^\/api\/groups\/\d+\/(sync)$/.test(path)) return 'manage_groups';
+  if (/^\/api\/groups\/\d+\/audit\/pull$/.test(path)) return 'manage_security';
   if (/^\/api\/groups\/\d+\/(rank|kick)$/.test(path)) return 'manage_members';
   if (/^\/api\/groups\/\d+\/(panic|revert-actor|join-gate\/run)$/.test(path)) return 'manage_security';
   if (/^\/api\/groups\/\d+\/(role-operations\/(preview|execute))$/.test(path)) return 'manage_members';
