@@ -164,6 +164,23 @@ CREATE TABLE IF NOT EXISTS access_events (
 );
 CREATE INDEX IF NOT EXISTS access_events_created ON access_events (created_at DESC);
 
+CREATE TABLE IF NOT EXISTS api_tokens (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  name TEXT NOT NULL,
+  token_hash TEXT NOT NULL UNIQUE,
+  token_hint TEXT NOT NULL,
+  scopes TEXT NOT NULL,
+  group_ids TEXT NOT NULL,
+  created_by INTEGER,
+  created_by_username TEXT,
+  created_at TEXT NOT NULL,
+  expires_at TEXT,
+  last_used_at TEXT,
+  revoked_at TEXT
+);
+CREATE INDEX IF NOT EXISTS api_tokens_revoked ON api_tokens (revoked_at, expires_at);
+
+
 CREATE TABLE IF NOT EXISTS incidents (
   id INTEGER PRIMARY KEY AUTOINCREMENT,
   group_id INTEGER NOT NULL,
@@ -332,6 +349,61 @@ export class Store {
   listAccessEvents(limit = 50) {
     const bounded = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 50)));
     return this.db.prepare('SELECT * FROM access_events ORDER BY created_at DESC, id DESC LIMIT ?').all(bounded);
+  }
+
+  // ---------- scoped bot API tokens ----------
+  createApiToken({ name, token, scopes, groupIds, createdBy = null, createdByUsername = null, expiresAt = null }) {
+    const hash = createHash('sha256').update(String(token)).digest('hex');
+    const result = this.db.prepare(
+      'INSERT INTO api_tokens (name, token_hash, token_hint, scopes, group_ids, created_by, created_by_username, created_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(
+      String(name),
+      hash,
+      String(token).slice(-6),
+      JSON.stringify(scopes),
+      JSON.stringify(groupIds),
+      createdBy === null ? null : Number(createdBy),
+      createdByUsername,
+      nowIso(),
+      expiresAt,
+    );
+    return this.getApiTokenMetadata(Number(result.lastInsertRowid));
+  }
+
+  listApiTokens() {
+    return this.db.prepare(
+      'SELECT id, name, token_hint, scopes, group_ids, created_by, created_by_username, created_at, expires_at, last_used_at, revoked_at FROM api_tokens ORDER BY created_at DESC, id DESC',
+    ).all().map((row) => ({
+      ...row,
+      scopes: safeJsonParse(row.scopes, []),
+      groupIds: safeJsonParse(row.group_ids, []),
+    }));
+  }
+
+  getApiTokenMetadata(id) {
+    return this.listApiTokens().find((row) => row.id === Number(id)) ?? null;
+  }
+
+  getApiTokenBySecret(token) {
+    if (!token) return null;
+    const hash = createHash('sha256').update(String(token)).digest('hex');
+    const row = this.db.prepare('SELECT * FROM api_tokens WHERE token_hash = ?').get(hash);
+    return row ? {
+      ...row,
+      scopes: safeJsonParse(row.scopes, []),
+      groupIds: safeJsonParse(row.group_ids, []),
+    } : null;
+  }
+
+  touchApiToken(id) {
+    this.db.prepare('UPDATE api_tokens SET last_used_at = ? WHERE id = ?').run(nowIso(), Number(id));
+  }
+
+  revokeApiToken(id) {
+    const token = this.getApiTokenMetadata(id);
+    if (!token) return null;
+    this.db.prepare('UPDATE api_tokens SET revoked_at = ? WHERE id = ? AND revoked_at IS NULL').run(nowIso(), Number(id));
+    return this.getApiTokenMetadata(id);
   }
 
   // ---------- incident center ----------
