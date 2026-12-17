@@ -361,3 +361,38 @@ test('member profile returns visible multi-role assignments and marks omitted ro
     mockRoblox.state.omitMembershipRoles = false;
   }
 });
+
+
+test('credential test uses cookie fallback only after an authentication rejection', async () => {
+  mockRoblox.state.roleReadStatus = 401;
+  mockRoblox.state.auditKeyStatus = 401;
+  mockRoblox.state.auditCookieStatus = 0;
+  try {
+    const response = await api('/api/groups/555/test', { method: 'POST', body: {} });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.results.find((row) => row.label === 'Roles').ok, true);
+    assert.equal(data.results.find((row) => row.label === 'Audit log').ok, true);
+    assert.ok(mockRoblox.state.auditCalls.some((call) => call.cookie && !call.apiKey));
+  } finally {
+    mockRoblox.state.roleReadStatus = 0;
+    mockRoblox.state.auditKeyStatus = 0;
+    mockRoblox.state.auditCookieStatus = 0;
+  }
+});
+
+test('audit API outages do not silently fall back to a different credential', async () => {
+  mockRoblox.state.auditKeyStatus = 503;
+  mockRoblox.state.auditCalls = [];
+  try {
+    const response = await api('/api/groups/555/test', { method: 'POST', body: {} });
+    const data = await response.json();
+    assert.equal(response.status, 200);
+    assert.equal(data.results.find((row) => row.label === 'Audit log').ok, false);
+    assert.equal(mockRoblox.state.auditCalls.length, 1);
+    assert.equal(mockRoblox.state.auditCalls[0].apiKey, true);
+    assert.equal(mockRoblox.state.auditCalls[0].cookie, false);
+  } finally {
+    mockRoblox.state.auditKeyStatus = 0;
+  }
+});
