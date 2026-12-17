@@ -419,9 +419,15 @@ export class GroupApi {
     url.searchParams.set('sortOrder', 'Desc');
     if (cursor) url.searchParams.set('cursor', cursor);
     const data = await request(url.toString());
+    if (!data || typeof data !== 'object' || !Array.isArray(data.data)) {
+      throw new RobloxError('Roblox returned an incomplete member-list response; the page was not imported.', { status: 502, code: 'invalid_member_page' });
+    }
+    if (data.nextPageCursor !== undefined && data.nextPageCursor !== null && typeof data.nextPageCursor !== 'string') {
+      throw new RobloxError('Roblox returned an invalid member-list cursor.', { status: 502, code: 'invalid_member_cursor' });
+    }
     return {
-      next: data?.nextPageCursor || null,
-      members: (data?.data ?? []).map((entry) => ({
+      next: data.nextPageCursor || null,
+      members: data.data.map((entry) => ({
         userId: entry.user?.userId,
         username: entry.user?.username,
         displayName: entry.user?.displayName,
