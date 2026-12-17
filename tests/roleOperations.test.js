@@ -201,6 +201,13 @@ test('bulk role changes require a different administrator approval', async () =>
   assert.equal(login.status, 200);
   const secondCookie = login.headers.get('set-cookie').split(';')[0];
 
+  const settings = await request('/api/settings', { auth: secondCookie });
+  assert.equal(settings.status, 200);
+  const settingsData = await settings.json();
+  assert.equal(settingsData.apiToken, null);
+  const rotateToken = await request('/api/settings/token/rotate', { auth: secondCookie, body: {} });
+  assert.equal(rotateToken.status, 403);
+
   const approved = await request('/api/approvals/' + approvalId + '/approve', {
     auth: secondCookie,
     body: { note: 'Reviewed target list.' },
@@ -211,6 +218,7 @@ test('bulk role changes require a different administrator approval', async () =>
   assert.equal(result.result.results.filter((entry) => entry.status === 'success').length, 2);
   assert.equal(mock.state.assignCalls.length, 2);
 
+  ctx.store.upsertGroup({ id: 555, policy: { requireApprovalForBulkRoles: false } });
   const directPlan = await (await preview(root, { users: [1, 2], roleId: 3, operation: 'add' })).json();
   const directBulk = await execute(root, directPlan.previewId);
   assert.equal(directBulk.status, 403);
