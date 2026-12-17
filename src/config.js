@@ -32,6 +32,8 @@ export const config = {
   dbFile: process.env.DB_FILE ?? path.join(dataDir, 'revert-bot.db'),
   demo: process.env.DEMO === '1',
   pollIntervalSeconds: Number(process.env.POLL_INTERVAL_SECONDS ?? 20),
+  backupIntervalHours: Math.max(0, Number(process.env.BACKUP_INTERVAL_HOURS ?? 24) || 0),
+  backupRetention: Math.max(1, Math.min(100, Math.trunc(Number(process.env.BACKUP_RETENTION ?? 10) || 10))),
   adminUser: process.env.ADMIN_USER ?? 'admin',
   adminPassword: process.env.ADMIN_PASSWORD ?? null,
   sessionSecret:
