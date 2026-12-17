@@ -784,40 +784,61 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
 
   r.post('/api/groups/:id/sync', authenticated, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
-    const api = new GroupApi(group);
+    const api = new GroupApi(group, { store });
     const { roles, usedPublicFallback } = await api.getReadableRoles();
-    if (!roles.length) throw new HttpError(502, 'Roblox returned no roles');
-    if (!usedPublicFallback) store.replaceRoles(group.id, roles);
+    if (!Array.isArray(roles) || !roles.length) throw new HttpError(502, 'Roblox returned no roles; no cache or snapshot was changed');
+
     let cursor = null;
     let count = 0;
     const snapshotMembers = [];
     const maxPages = Math.max(1, Math.min(100, Math.trunc(Number(ctx.query.get('pages')) || 20)));
     for (let page = 0; page < maxPages; page += 1) {
-      const { members, next } = await api.listMembersPage(cursor);
-      const enriched = members.map((m) => {
-        const role = roles.find((role) => role.id === m.roleId);
-        return { ...m, rank: role?.rank ?? m.rank, roleName: role?.name ?? m.roleName };
+      const result = await api.listMembersPage(cursor);
+      if (!Array.isArray(result?.members)) throw new HttpError(502, 'Roblox returned an incomplete member page; no cache or snapshot was changed');
+      const enriched = result.members.map((member) => {
+        const role = roles.find((item) => item.id === member.roleId);
+        return { ...member, rank: role?.rank ?? member.rank, roleName: role?.name ?? member.roleName };
       });
-      store.upsertMembers(group.id, enriched);
       snapshotMembers.push(...enriched);
       count += enriched.length;
-      cursor = next;
+      cursor = result.next || null;
       if (!cursor) break;
+    }
+
+    // Commit only after every requested page has been fetched successfully.
+    // A page-limit result is still saved as an explicitly partial snapshot,
+    // but it does not replace the live member or role caches.
+    const complete = !cursor;
+    if (complete) {
+      if (!usedPublicFallback) store.replaceRoles(group.id, roles);
+      store.upsertMembers(group.id, snapshotMembers);
     }
     const snapshot = store.createGroupSnapshot({
       groupId: group.id,
       source: 'member-sync',
-      complete: !cursor,
+      complete,
       roleCoverage: 'member-list-role-field',
       members: snapshotMembers,
       roles,
-      note: usedPublicFallback ? 'Snapshot captured using a public role fallback; private roles may be omitted.' : 'Stores the role field exposed by the member-list endpoint; it does not enumerate every role on multi-role memberships.',
+      note: !complete
+        ? 'Partial snapshot only. Member-list pagination remains; the live member cache was not modified.'
+        : usedPublicFallback
+          ? 'Snapshot captured with public-role fallback; private roles may be omitted.'
+          : 'Stores the member-list role field. It does not enumerate every role on multi-role memberships.',
+    });
+    const now = new Date().toISOString();
+    store.updateGroupState(group.id, {
+      lastSyncStatus: complete ? 'complete' : 'partial',
+      lastSyncDetail: complete ? `Captured ${count} member record(s) from ${maxPages} or fewer page(s).` : `Captured ${count} member record(s); more pages remain. Live member cache was not modified.`,
+      lastFullSyncAt: complete ? now : undefined,
+      lastMemberSyncAt: complete ? now : undefined,
     });
     sendJson(ctx.res, 200, {
       ok: true,
       roles: roles.length,
       members: count,
-      complete: !cursor,
+      complete,
+      memberCacheUpdated: complete,
       readOnlyFallback: usedPublicFallback,
       snapshotId: snapshot.id,
       snapshotComplete: snapshot.complete,
