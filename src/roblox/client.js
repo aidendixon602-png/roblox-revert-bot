@@ -238,12 +238,12 @@ export function actionLabel(actionType) {
 // ---------------------------------------------------------------------------
 
 export class GroupApi {
-  constructor(group, { store = null } = {}) {
+  constructor(group, { store = null, forceCredentialCheck = false } = {}) {
     this.groupId = Number(group.id);
     this.apiKey = group.apiKey || null;
     this.cookie = group.cookie || null;
-    this.apiKeyInvalid = !arguments[1]?.forceCredentialCheck && group.apiKeyStatus === 'invalid';
-    this.cookieInvalid = !arguments[1]?.forceCredentialCheck && group.cookieStatus === 'invalid';
+    this.apiKeyInvalid = !forceCredentialCheck && group.apiKeyStatus === 'invalid';
+    this.cookieInvalid = !forceCredentialCheck && group.cookieStatus === 'invalid';
     this.oauthAccessToken = group.oauthAccessToken || null;
     this.oauthRefreshToken = group.oauthRefreshToken || null;
     this.oauthAccessExpiresAt = group.oauthAccessExpiresAt || null;
@@ -258,7 +258,7 @@ export class GroupApi {
   }
 
   get canCookie() {
-    return Boolean(this.cookie);
+    return Boolean(this.cookie && !this.cookieInvalid);
   }
 
   async getOAuthAccessToken({ forceRefresh = false } = {}) {
@@ -404,9 +404,9 @@ export class GroupApi {
   async getReadableRoles() {
     try {
       const roles = await this.getRoles();
-      return { roles, usedPublicFallback: false, apiKeyRejected: Boolean(this.apiKeyInvalid) };
+      return { roles, usedPublicFallback: !this.canWriteCloud, apiKeyRejected: Boolean(this.apiKeyInvalid) };
     } catch (err) {
-      if ((!this.apiKey && !this.oauthRefreshToken && !this.oauthAccessToken) || !this.cookie || ![401, 403].includes(err.status)) throw err;
+      if ((!this.apiKey && !this.oauthRefreshToken && !this.oauthAccessToken) || !this.canCookie || ![401, 403].includes(err.status)) throw err;
       const roles = await new GroupApi({ id: this.groupId }).getRoles();
       return { roles, usedPublicFallback: true, apiKeyRejected: Boolean(this.apiKeyInvalid) };
     }
@@ -434,7 +434,7 @@ export class GroupApi {
 
   /** Look up an Open Cloud membership by user, preserving its opaque resource ID. */
   async findMembership(userId) {
-    if (!this.apiKey) return null;
+    if (!this.canWriteCloud) return null;
     const memberships = await this.findMemberships([Number(userId)]);
     return memberships.get(Number(userId)) ?? null;
   }
@@ -489,7 +489,7 @@ export class GroupApi {
       });
       return { via: 'cloud', data };
     }
-    if (this.cookie) {
+    if (this.canCookie) {
       const data = await request(`${this.base.groups}/v1/groups/${this.groupId}/users/${userId}`, {
         method: 'PATCH',
         cookie: this.cookie,
@@ -575,6 +575,7 @@ export class GroupApi {
       } while (pageToken);
       return out;
     }
+    if (!this.canCookie) throw new RobloxError('A valid Roblox cookie is required to list legacy join requests.', { status: 401 });
     const data = await request(`${this.base.groups}/v1/groups/${this.groupId}/join-requests?limit=100`, {
       cookie: this.cookie,
     });
