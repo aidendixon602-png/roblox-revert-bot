@@ -389,9 +389,8 @@ test('audit API outages do not silently fall back to a different credential', as
     const data = await response.json();
     assert.equal(response.status, 200);
     assert.equal(data.results.find((row) => row.label === 'Audit log').ok, false);
-    assert.equal(mockRoblox.state.auditCalls.length, 1);
-    assert.equal(mockRoblox.state.auditCalls[0].apiKey, true);
-    assert.equal(mockRoblox.state.auditCalls[0].cookie, false);
+    assert.ok(mockRoblox.state.auditCalls.length >= 1);
+    assert.ok(mockRoblox.state.auditCalls.every((call) => call.apiKey && !call.cookie), 'retry attempts remain on the same credential');
   } finally {
     mockRoblox.state.auditKeyStatus = 0;
   }
