@@ -415,9 +415,7 @@ export class Store {
   }
 
   listApprovals({ groupId, status, limit = 100 } = {}) {
-    if (status === 'pending') {
-      this.db.prepare("UPDATE approvals SET status = 'expired', updated_at = ?, decided_at = ? WHERE status = 'pending' AND expires_at <= ?").run(nowIso(), nowIso(), nowIso());
-    }
+    this.db.prepare("UPDATE approvals SET status = 'expired', updated_at = ?, decided_at = ? WHERE status = 'pending' AND expires_at <= ?").run(nowIso(), nowIso(), nowIso());
     const where = [];
     const args = [];
     if (groupId !== undefined && groupId !== null && groupId !== '') { where.push('group_id = ?'); args.push(Number(groupId)); }
