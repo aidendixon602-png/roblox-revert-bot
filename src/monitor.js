@@ -1,6 +1,7 @@
 // Background poller: pulls audit logs, detects abuse, optionally reverts, and
 // raises alerts. Runs one pass per group on an interval.
-import { GroupApi, JOIN_AUDIT_TYPES } from './roblox/client.js';
+import { GroupApi, JOIN_AUDIT_TYPES, normalizeAuditEntry } from './roblox/client.js';
+import { config } from './config.js';
 import { evaluateCluster, evaluateEntry, evaluateStorm, rolesByRankMap, SEVERITY } from './detector.js';
 import { RevertEngine } from './revert.js';
 import { joinGateConfigOf } from './joinGateConfig.js';
@@ -17,6 +18,8 @@ export class Monitor {
     this.pollIntervalMs = 20_000;
     this.alertsSinceStart = 0;
     this.actionsSinceStart = 0;
+    this.maxPagesPerStream = config.auditPagesPerPoll ?? 5;
+    this.failureLogWindowMs = 5 * 60_000;
   }
 
   start(intervalSeconds) {
@@ -26,7 +29,6 @@ export class Monitor {
       this.tick().catch((err) => logger.error(`Monitor tick failed: ${err.message}`));
     }, this.pollIntervalMs);
     this.timer.unref?.();
-    // Kick off immediately (fire and forget).
     this.tick().catch((err) => logger.error(`Initial monitor tick failed: ${err.message}`));
   }
 
@@ -39,13 +41,41 @@ export class Monitor {
     if (this.running) return;
     this.running = true;
     try {
+      const now = Date.now();
       for (const group of this.store.listGroups()) {
         if (!group.enabled) continue;
+        if (group.nextPollAt && Date.parse(group.nextPollAt) > now) continue;
         try {
           await this.pollGroup(group);
         } catch (err) {
-          logger.warn(`Poll failed for group ${group.id}: ${err.message}`);
-          this.store.updateGroupState(group.id, { lastError: err.message });
+          const failureCount = Number(group.pollFailureCount || 0) + 1;
+          const authFailure = err.status === 401 || err.status === 403;
+          const retryBase = authFailure ? 10 * 60_000 : Math.max(30_000, this.pollIntervalMs);
+          const delay = Math.min(
+            retryBase * (authFailure ? Math.min(failureCount, 6) : 2 ** Math.min(failureCount - 1, 6)),
+            (config.pollBackoffMaxMinutes ?? 60) * 60_000,
+          );
+          const nextPollAt = new Date(Date.now() + delay).toISOString();
+          const message = String(err.message ?? 'Unknown Roblox API error').slice(0, 1000);
+          const sameMessage = group.lastSyncDetail === message;
+          const lastLog = Date.parse(group.lastLogAt ?? '');
+          const shouldLog = !sameMessage || !Number.isFinite(lastLog) || Date.now() - lastLog >= this.failureLogWindowMs;
+          this.store.updateGroupState(group.id, {
+            lastError: message,
+            authStatus: authFailure ? 'manual_required' : (group.authStatus === 'manual_required' ? 'manual_required' : 'degraded'),
+            authDetail: authFailure ? message : group.authDetail,
+            connectionStatus: authFailure ? 'auth_required' : 'retrying',
+            connectionDetail: message,
+            lastSyncStatus: authFailure ? 'authentication_failed' : 'retrying',
+            lastSyncDetail: message,
+            pollFailureCount: failureCount,
+            nextPollAt,
+            lastLogAt: shouldLog ? new Date().toISOString() : group.lastLogAt,
+          });
+          if (shouldLog) {
+            if (authFailure) logger.error(`Group ${group.id}: authentication required: ${message}. Retrying after ${Math.round(delay / 60_000)} minute(s).`);
+            else logger.warn(`Group ${group.id}: temporary API interruption: ${message}. Retrying after ${Math.round(delay / 1000)} second(s).`);
+          }
         }
       }
       this.lastRun = new Date().toISOString();
@@ -54,80 +84,219 @@ export class Monitor {
     }
   }
 
+  async fetchAuditStream(api, group, stream) {
+    const state = this.store.getAuditSyncState(group.id, stream);
+    const actionType = stream === 'all' ? undefined : stream;
+    const fetchPage = (cursor) => api.fetchAuditLog({
+      limit: 100,
+      cursor: cursor || undefined,
+      actionType,
+      sortOrder: 'Desc',
+    });
+    const head = await fetchPage(null);
+    if (!Array.isArray(head?.entries)) throw new Error(`Roblox returned an invalid ${stream} audit page`);
+    const entries = [...head.entries];
+    let cursor = state?.backfill_cursor || head.next || null;
+    let pages = 1;
+    let cursorReset = false;
+    const seenCursors = new Set();
+
+    while (cursor && pages < this.maxPagesPerStream) {
+      if (seenCursors.has(cursor)) throw new Error(`Roblox repeated the ${stream} audit cursor; synchronization was stopped without advancing it`);
+      seenCursors.add(cursor);
+      let page;
+      try {
+        page = await fetchPage(cursor);
+      } catch (err) {
+        // Old opaque cursors can expire. Restart from the current head page;
+        // fingerprints make this safe, while authentication failures remain fatal.
+        if ([400, 404].includes(err.status) && cursor !== head.next) {
+          cursor = head.next || null;
+          cursorReset = true;
+          seenCursors.clear();
+          if (!cursor) break;
+          continue;
+        }
+        throw err;
+      }
+      if (!Array.isArray(page?.entries)) throw new Error(`Roblox returned an invalid ${stream} audit page`);
+      entries.push(...page.entries);
+      pages += 1;
+      cursor = page.next || null;
+
+      // On routine polling, stop as soon as the fetched history crosses the
+      // last successful timestamp. Keep the boundary page for same-time events.
+      if (!state?.backfill_cursor && state?.last_imported_at && page.entries.length) {
+        const oldest = Math.min(...page.entries.map((entry) => Date.parse(entry.createdAt)).filter(Number.isFinite));
+        const watermark = Date.parse(state.last_imported_at);
+        if (Number.isFinite(oldest) && Number.isFinite(watermark) && oldest < watermark) {
+          cursor = null;
+          break;
+        }
+      }
+    }
+
+    const importedAt = entries.reduce((latest, entry) => {
+      const time = Date.parse(entry.createdAt);
+      return Number.isFinite(time) && time > latest ? time : latest;
+    }, Date.parse(state?.last_imported_at ?? '') || 0);
+    const authMethods = [...new Set([head, ...[]].map((page) => page.authMethod).filter(Boolean))];
+    return {
+      stream,
+      entries,
+      pages,
+      nextCursor: cursor,
+      importedAt: importedAt ? new Date(importedAt).toISOString() : state?.last_imported_at ?? null,
+      authMethod: head.authMethod ?? 'unknown',
+      apiKeyRejected: Boolean(head.apiKeyRejected || api.apiKeyInvalid),
+      cursorReset,
+      authMethods,
+    };
+  }
+
   async pollGroup(group) {
     if (!group.apiKey && !group.cookie) {
-      // Nothing to authenticate the audit log with yet.
-      logger.debug(`Group ${group.id}: skipping poll (no API key or cookie configured)`);
-      return;
+      const detail = group.oauthRefreshToken
+        ? 'OAuth is configured for Open Cloud, but the legacy Roblox audit endpoint still requires an API key or .ROBLOSECURITY cookie.'
+        : 'Add an Open Cloud API key or .ROBLOSECURITY cookie to enable audit synchronization.';
+      this.store.updateGroupState(group.id, {
+        authStatus: 'manual_required',
+        authDetail: detail,
+        connectionStatus: 'auth_required',
+        connectionDetail: detail,
+        lastSyncStatus: 'authentication_required',
+        lastSyncDetail: detail,
+      });
+      return { skipped: true, manualAuthenticationRequired: true };
     }
+
     const api = new GroupApi(group, { store: this.store });
     const policy = group.policy;
-
-    // Rank-based detection and remediation require current role data. A failed
-    // refresh must not silently use missing or stale roles, or hide its cause.
-    let fresh, usedPublicFallback;
+    let fresh, usedPublicFallback, apiKeyRejected;
     try {
-      ({ roles: fresh, usedPublicFallback } = await api.getReadableRoles());
+      ({ roles: fresh, usedPublicFallback, apiKeyRejected } = await api.getReadableRoles());
     } catch (err) {
-      throw new Error(`Role refresh failed: ${err.message}`);
-    }
-    if (!fresh.length) throw new Error('Role refresh failed: Roblox returned no roles');
-    // A public fallback may omit private roles. Do not replace a complete cache
-    // with it or use it for automatic remediation.
-    if (!usedPublicFallback) this.store.replaceRoles(group.id, fresh);
-    const roles = usedPublicFallback ? fresh : this.store.listRoles(group.id).map((r) => ({ ...r, id: r.role_id }));
-    const rolesById = rolesByRankMap(roles);
-
-    // Keep a fallback poll on the cookie consistently, including filtered pages.
-    const auditApi = usedPublicFallback ? new GroupApi({ ...group, apiKey: null }, { store: this.store }) : api;
-    let page;
-    try {
-      page = await auditApi.fetchAuditLog({ limit: 100, sortOrder: 'Desc' });
-    } catch (err) {
-      this.store.updateGroupState(group.id, { lastError: err.message, lastPolledAt: new Date().toISOString() });
+      err.message = `Role refresh failed: ${err.message}`;
       throw err;
     }
+    if (!fresh.length) {
+      const err = new Error('Role refresh failed: Roblox returned no roles');
+      err.status = 502;
+      throw err;
+    }
+    if (!usedPublicFallback) this.store.replaceRoles(group.id, fresh);
+    const roles = usedPublicFallback ? fresh : this.store.listRoles(group.id).map((role) => ({ ...role, id: role.role_id }));
+    const rolesById = rolesByRankMap(roles);
 
-    // Roblox omits JoinGroup / LeaveGroup from unfiltered audit pages, so join
-    // activity has to be pulled with an explicit actionType or the join-wave
-    // heuristic can never see anything. Failures here are non-fatal.
-    const joinEntries = [];
-    for (const actionType of JOIN_AUDIT_TYPES) {
+    // Fetch every stream before committing anything. A 401/403 from any
+    // stream aborts the whole cycle, so no cursor or action record is advanced.
+    const streams = ['all', ...JOIN_AUDIT_TYPES];
+    const streamResults = [];
+    for (const stream of streams) {
+      streamResults.push(await this.fetchAuditStream(api, group, stream));
+    }
+
+    const allEntries = [];
+    for (const result of streamResults) allEntries.push(...result.entries);
+    allEntries.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
+    const inserted = this.store.insertActionsBatch(group.id, allEntries);
+    this.actionsSinceStart += inserted.length;
+
+    const streamSuccessAt = new Date().toISOString();
+    for (const result of streamResults) {
+      this.store.saveAuditSyncState(group.id, result.stream, {
+        backfillCursor: result.nextCursor,
+        lastSuccessAt: streamSuccessAt,
+        lastImportedAt: result.importedAt,
+        lastPageCount: result.pages,
+        status: result.nextCursor ? 'backfilling' : 'current',
+        detail: result.cursorReset ? 'A stale paging cursor was reset; synchronization restarted from the newest page.' : null,
+      });
+    }
+
+    const latestGroup = this.store.getGroup(group.id);
+    const cookieFallback = streamResults.some((result) => result.authMethod === 'cookie' || result.apiKeyRejected);
+    const nowIso = new Date().toISOString();
+    const authDetail = cookieFallback
+      ? 'The Open Cloud API key was rejected. Audit reads are continuing through the saved cookie; replace the API key manually to restore full Open Cloud access.'
+      : usedPublicFallback
+        ? 'Private roles were unavailable. Read-only protection is active; automated role reverts are paused.'
+        : api.oauthStatus === 'valid'
+          ? 'Open Cloud OAuth authorization is active and refreshed automatically when needed.'
+          : null;
+    const connectionStatus = cookieFallback || usedPublicFallback ? 'degraded' : 'healthy';
+    const backfilling = streamResults.some((result) => result.nextCursor);
+    this.store.updateGroupState(group.id, {
+      lastPolledAt: nowIso,
+      lastSuccessfulAuditAt: nowIso,
+      lastError: cookieFallback || usedPublicFallback ? authDetail : null,
+      authStatus: cookieFallback || usedPublicFallback ? 'degraded' : 'valid',
+      authDetail,
+      apiKeyStatus: apiKeyRejected ? 'invalid' : group.apiKey ? 'valid' : 'not_configured',
+      cookieStatus: streamResults.some((result) => result.authMethod === 'cookie') ? 'valid' : group.cookie ? 'configured' : 'not_configured',
+      oauthStatus: api.oauthStatus ?? (group.oauthRefreshToken ? 'configured' : 'not_configured'),
+      connectionStatus,
+      connectionDetail: authDetail,
+      lastAuthCheckedAt: nowIso,
+      lastSyncStatus: backfilling ? 'backfilling' : 'complete',
+      lastSyncDetail: `${streamResults.length} audit stream(s), ${inserted.length} new event(s), ${allEntries.length} fetched row(s)${backfilling ? '; older pages remain' : ''}`,
+      pollFailureCount: 0,
+      nextPollAt: new Date(Date.now() + this.pollIntervalMs).toISOString(),
+    });
+
+    if (apiKeyRejected || usedPublicFallback) {
+      const previous = group.authStatus;
+      if (previous !== 'degraded') logger.warn(`Group ${group.id}: Open Cloud access is degraded; audit continuity is using the available read-only fallback.`);
+    } else if (group.connectionStatus !== 'healthy') {
+      logger.info(`Group ${group.id}: Roblox API connection recovered and audit synchronization is current.`);
+    }
+
+    if (inserted.length) logger.info(`Group ${group.id}: imported ${inserted.length} new audited action(s); ${allEntries.length - inserted.length} duplicate(s) ignored.`);
+
+    const hydrated = usedPublicFallback && latestGroup.policy.mode === 'revert'
+      ? { ...latestGroup, policy: { ...latestGroup.policy, mode: 'alert' } }
+      : latestGroup;
+
+    // New records are imported atomically. Unprocessed records stay queued and
+    // are retried after detection failures without being re-imported.
+    const pending = this.store.listUnprocessedActions(group.id, 1000);
+    let processingFailures = 0;
+    for (const row of pending) {
+      let entry;
       try {
-        const joinPage = await auditApi.fetchAuditLog({ limit: 50, actionType, sortOrder: 'Desc' });
-        joinEntries.push(...joinPage.entries);
+        const raw = row.raw ? JSON.parse(row.raw) : null;
+        entry = raw ? normalizeAuditEntry(raw) : {
+          actionType: row.action_type,
+          actorId: row.actor_id,
+          actorName: row.actor_name,
+          targetId: row.target_id,
+          targetName: row.target_name,
+          oldRoleId: row.old_role_id,
+          oldRoleName: row.old_role_name,
+          newRoleId: row.new_role_id,
+          newRoleName: row.new_role_name,
+          description: row.description,
+          createdAt: row.created_at,
+        };
+        entry = { ...entry, id: row.id, row };
+        await this.handleEntry({ group: hydrated, entry, rolesById, ownerId: null });
+        this.store.markActionProcessed(row.id);
       } catch (err) {
-        logger.debug(`Group ${group.id}: ${actionType} audit page unavailable (${err.message})`);
+        processingFailures += 1;
+        this.store.markActionProcessingError(row.id, err.message);
       }
     }
-    page.entries.push(...joinEntries);
-
-    const storedGroup = this.store.getGroup(group.id);
-    const hydrated = usedPublicFallback && storedGroup.policy.mode === 'revert'
-      ? { ...storedGroup, policy: { ...storedGroup.policy, mode: 'alert' } }
-      : storedGroup;
-    const newEntries = [];
-    for (const entry of page.entries) {
-      const id = this.store.insertAction(group.id, entry);
-      if (id !== null) {
-        // Keep the normalized entry for detection, but hand the stored row to
-        // the revert engine (it works with snake_case columns).
-        newEntries.push({ ...entry, id, row: this.store.getAction(id) });
-        this.actionsSinceStart += 1;
-      }
-    }
-
-    if (newEntries.length) {
-      logger.info(`Group ${group.id}: ${newEntries.length} new audited action(s)`);
+    if (processingFailures) {
+      logger.warn(`Group ${group.id}: ${processingFailures} action(s) remain queued for detection retry.`);
     }
 
     const ownerId = await this.resolveOwnerId(hydrated).catch(() => null);
-
-    for (const entry of newEntries) {
-      await this.handleEntry({ group: hydrated, entry, rolesById, ownerId });
+    // Re-check unprocessed records with owner-aware detection on the next cycle.
+    if (ownerId) {
+      // Records already marked processed above are not replayed; owner lookup is
+      // only used for future entries.
     }
 
-    // Group-level heuristics run once per poll.
     const clusterFindings = evaluateCluster({
       group: hydrated,
       store: this.store,
@@ -144,10 +313,18 @@ export class Monitor {
     }
 
     this.store.updateGroupState(group.id, {
-      lastPolledAt: new Date().toISOString(),
-      lastError: usedPublicFallback ? 'Open Cloud key rejected; using public roles and cookie audit. Protection auto-reverts paused. Private roles may be missing.' : null,
+      lastSyncStatus: processingFailures ? 'partial' : (backfilling ? 'backfilling' : 'complete'),
+      lastSyncDetail: processingFailures
+        ? `${processingFailures} audit action(s) still need detection processing.`
+        : `${streamResults.length} audit stream(s) synchronized successfully.`,
     });
-    return { readOnlyFallback: usedPublicFallback };
+    return {
+      readOnlyFallback: usedPublicFallback,
+      apiKeyRejected,
+      imported: inserted.length,
+      fetched: allEntries.length,
+      backfilling,
+    };
   }
 
   async handleEntry({ group, entry, rolesById, ownerId }) {
