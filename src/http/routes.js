@@ -729,6 +729,38 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
     });
   });
 
+  r.post('/api/groups/:id/connection-test', authenticated, csrfGuard, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    if (!group.apiKey && !group.cookie) {
+      sendJson(ctx.res, 200, { ok: false, status: 'missing_credentials', manualActionRequired: true, message: 'Add an Open Cloud API key or Roblox cookie.' });
+      return;
+    }
+    try {
+      const api = new GroupApi(group);
+      const { roles, usedPublicFallback } = await api.getReadableRoles();
+      if (!roles.length) throw new Error('Roblox returned no group roles.');
+      const audit = await new GroupApi(usedPublicFallback ? { ...group, apiKey: null } : group).fetchAuditLog({ limit: 1, sortOrder: 'Desc' });
+      sendJson(ctx.res, 200, {
+        ok: true,
+        status: usedPublicFallback ? 'credential_warning' : 'connected',
+        manualActionRequired: usedPublicFallback,
+        roleCount: roles.length,
+        auditReadable: true,
+        auditSampleCount: audit.entries.length,
+        message: usedPublicFallback
+          ? 'Cookie fallback works, but the Open Cloud API key was rejected. Replace the API key to restore full protection.'
+          : 'Roblox credentials and audit-log access are working.',
+      });
+    } catch (err) {
+      sendJson(ctx.res, 200, {
+        ok: false,
+        status: [401, 403].includes(err.status) ? 'reauth_required' : 'disconnected',
+        manualActionRequired: [401, 403].includes(err.status),
+        message: String(err.message ?? 'Connection test failed').slice(0, 500),
+      });
+    }
+  });
+
   r.patch('/api/groups/:id', authenticated, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     const body = await readJsonBody(ctx.req);
