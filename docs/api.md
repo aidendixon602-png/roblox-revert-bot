@@ -105,3 +105,28 @@ Incident status writes and notes require the `manage_incidents` permission. The 
 - `GET /api/groups/:id/staff-activity?days=30` returns audit-backed staff activity counts for a bounded 1–365 day window.
 
 The endpoint reports observed actions only. Activity volume is not a misconduct determination.
+
+
+## Operation approvals
+
+Bulk additive role changes and bulk kicks are submitted through the two-person approval queue:
+
+- `POST /api/groups/:id/approvals` creates an approval request. Supported operations are `add`, `remove`, and `kick`. Role operations accept up to 25 targets; kick requests accept up to 50. The requester must have `request_approval`.
+- `GET /api/approvals?groupId=123&status=pending` lists requests.
+- `POST /api/approvals/:id/approve` approves and executes a request. The approver must have `approve_operations` and must be a different account from the requester.
+- `POST /api/approvals/:id/reject` rejects a pending request.
+- `POST /api/approvals/:id/cancel` lets the original requester cancel a pending request.
+
+Approvals expire after 24 hours. Role previews are regenerated at approval time and role, credentials, membership, and watchlist conditions are rechecked. Bulk role operations are rejected by the normal execute endpoint unless invoked through an approved request. Bulk set-rank is disabled because the set-role API can replace other roles; use additive role operations instead. Bulk kicks require a group cookie with kick permission.
+
+The queue records per-target success, failure, and unknown outcomes. An unknown outcome may mean Roblox applied the write but the response was lost. Verify the member's state on Roblox before considering another attempt. Approval does not bypass Roblox role hierarchy or group permissions.
+
+## Credential encryption
+
+Set `CREDENTIAL_ENCRYPTION_KEY` to a 32-byte base64 value or 64-character hex value. Generate a base64 key with:
+
+```sh
+node -e "console.log(require('crypto').randomBytes(32).toString('base64'))"
+```
+
+When configured, existing plaintext API keys and cookies are migrated automatically and future credential writes use AES-256-GCM. Store the key outside the repository and preserve it securely with backups. An encrypted database cannot decrypt those credentials without the original key. Deployments without the setting continue to read legacy plaintext values for compatibility.
