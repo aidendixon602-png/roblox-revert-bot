@@ -466,7 +466,7 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
       };
     } else if (approval.operation === 'kick') {
       if (!group.cookie) throw new HttpError(409, 'The group kick credential is no longer configured');
-      const api = new GroupApi(group);
+      const api = new GroupApi(group, { store, forceCredentialCheck: true });
       const results = [];
       for (const userId of approval.payload.users) {
         try {
@@ -748,7 +748,24 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
       patch.oauthAccessExpiresAt = null;
     }
     if (body.policy) patch.policy = sanitizePolicy(body.policy);
+    const credentialsChanged = ['apiKey', 'cookie', 'oauthRefreshToken'].some((key) => Object.hasOwn(patch, key));
     const updated = store.upsertGroup({ id: group.id, ...patch });
+    if (credentialsChanged) {
+      store.abortMemberSync(group.id);
+      store.updateGroupState(group.id, {
+        apiKeyStatus: Object.hasOwn(patch, 'apiKey') ? (patch.apiKey ? 'unknown' : 'not_configured') : group.apiKeyStatus,
+        cookieStatus: Object.hasOwn(patch, 'cookie') ? (patch.cookie ? 'unknown' : 'not_configured') : group.cookieStatus,
+        oauthStatus: Object.hasOwn(patch, 'oauthRefreshToken') ? (patch.oauthRefreshToken ? 'configured' : 'not_configured') : group.oauthStatus,
+        authStatus: 'unknown',
+        authDetail: 'Credentials changed. Roblox authentication will be checked on the next poll.',
+        connectionStatus: 'unknown',
+        connectionDetail: 'Credentials changed; waiting for the next connection check.',
+        lastError: null,
+        pollFailureCount: 0,
+        nextPollAt: null,
+        lastAuthCheckedAt: null,
+      });
+    }
     sendJson(ctx.res, 200, { ...updated, apiKey: updated.apiKey ? '••••••••' : null, cookie: updated.cookie ? '••••••••' : null, oauthRefreshToken: updated.oauthRefreshToken ? '••••••••' : null, oauthAccessToken: undefined });
   });
 
@@ -1269,6 +1286,8 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
         lastSuccessfulAuditAt: group.lastSuccessfulAuditAt,
         lastSyncStatus: group.lastSyncStatus,
         lastSyncDetail: group.lastSyncDetail,
+        lastSuccessfulAuditAt: group.lastSuccessfulAuditAt,
+        lastFullSyncAt: group.lastFullSyncAt,
         lastFullSyncAt: group.lastFullSyncAt,
         nextPollAt: group.nextPollAt,
         pollFailureCount: group.pollFailureCount,
