@@ -231,6 +231,7 @@ All settings are environment variables (or `.env`):
 | `ADMIN_USER` | `admin` | Dashboard username |
 | `ADMIN_PASSWORD` | generated | Dashboard password (env value always wins) |
 | `SESSION_SECRET` | derived | Cookie signing secret |
+| `CREDENTIAL_ENCRYPTION_KEY` | unset | Optional 32-byte base64 or 64-character hex key for AES-256-GCM credential encryption |
 | `DATA_DIR` | `./data` | Where the SQLite database lives |
 | `DEMO` | – | `1` disables outbound webhooks |
 | `POLL_INTERVAL_SECONDS` | `20` | Audit-log poll interval |
@@ -253,8 +254,7 @@ For a simple backup, **stop the bot first**, then copy the whole `data` folder
 (or back up the Docker volume) to a secure location. Also keep a separate,
 secure copy of your `.env` if you customized it. Restore to the same data
 location before restarting. If you set `DB_FILE` or `DATA_DIR`, back up that
-custom location instead. The database and `.env` can contain sensitive
-credentials in plaintext: protect backups and never upload or share them.
+custom location instead. The database contains sensitive operational data. With `CREDENTIAL_ENCRYPTION_KEY` configured, saved Roblox API keys and cookies are encrypted at rest; without it, legacy credentials remain plaintext. Protect the database, `.env`, and encryption key. Never upload or share them.
 Searches and previews that are still in progress are not persisted as executable
 operations; repeat the search and review before making any changes. A dashboard
 polling interval is saved; `POLL_INTERVAL_SECONDS` supplies the initial default.
@@ -267,6 +267,7 @@ over dashboard password changes when the bot restarts.
 - Access-control changes and successful dashboard sign-ins are recorded in a separate administrative history. Disabled accounts are rejected on their next request.
 - State-changing requests are rejected when the `Origin` header doesn't match the host.
 - Credentials (API key, cookie) are never returned to the browser — the API masks them.
+- Set `CREDENTIAL_ENCRYPTION_KEY` to encrypt saved Roblox API keys and session cookies at rest with AES-256-GCM. On startup, existing plaintext credentials are migrated automatically. Keep the key outside the repository and with secure backups; without it, legacy credentials remain plaintext.
 - The dashboard has no third-party scripts, CDNs, or fonts. It is fully self-contained.
 - Run behind HTTPS (a reverse proxy) if exposed to the internet, and set `COOKIE_SECURE=1`.
 
