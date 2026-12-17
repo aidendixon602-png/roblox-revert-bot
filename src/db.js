@@ -538,7 +538,8 @@ export class Store {
   deleteGroup(id) {
     const numeric = Number(id);
     this.db.prepare('DELETE FROM groups WHERE id = ?').run(numeric);
-    for (const table of ['roles', 'members', 'actions', 'alerts', 'reverts', 'recovery', 'incident_archive']) {
+    this.db.prepare('DELETE FROM incident_events WHERE incident_id IN (SELECT id FROM incidents WHERE group_id = ?)').run(numeric);
+    for (const table of ['roles', 'members', 'actions', 'alerts', 'reverts', 'recovery', 'incident_archive', 'incidents', 'approvals']) {
       this.db.prepare(`DELETE FROM ${table} WHERE group_id = ?`).run(numeric);
     }
     this.db.prepare('DELETE FROM settings WHERE key = ?').run(`incident.draft.${numeric}`);
