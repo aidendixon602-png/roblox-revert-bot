@@ -169,3 +169,6 @@ Owner-only endpoints:
 Scoped tokens are stored as SHA-256 hashes, with a six-character hint for identification. The middleware filters `GET /api/bot/groups` to the token's group allowlist and blocks requests outside that allowlist. GET/HEAD requests require `read`; state-changing API calls require `write`. Token use timestamps are recorded.
 
 The legacy shared Bot API token remains active for backward compatibility and is still unrestricted across configured groups. Rotate or retire it after integrations have moved to scoped tokens.
+
+
+The Members page includes a profile view that calls `GET /api/groups/:id/members/:userId/roles` and displays the highest role plus all roles returned by Open Cloud. `rolesListReturned: false` means Roblox omitted the roles array; an empty `roles` array in that case is not proof that the member has no additional roles.
