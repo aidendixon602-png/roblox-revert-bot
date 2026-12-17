@@ -36,19 +36,34 @@ export function ensureAdminCredentials(store) {
     store.setSetting('admin.version', '1');
   }
   if (config.adminPassword) {
-    // Env password always wins so container restarts stay predictable.
+    // Environment credentials remain the owner bootstrap override.
     if (!verifyPassword(config.adminPassword, passwordHash)) {
-      store.setSetting('admin.password_hash', hashPassword(config.adminPassword));
+      passwordHash = hashPassword(config.adminPassword);
+      store.setSetting('admin.password_hash', passwordHash);
     }
-    store.setSetting('admin.username', config.adminUser);
+    username = config.adminUser;
+    store.setSetting('admin.username', username);
+  }
+
+  // One-time migration: the legacy administrator becomes the initial Owner.
+  let owner = store.listAccounts().find((account) => account.role === 'owner');
+  if (!owner) {
+    store.createAccount({ username, passwordHash, role: 'owner', active: true });
+    store.recordAccessEvent({ action: 'system.owner_account_migrated', targetUsername: username, detail: 'Initial Owner account created from legacy administrator credentials.' });
+  } else if (config.adminPassword) {
+    store.updateAccount(owner.id, { username: config.adminUser, passwordHash });
   }
 }
 
-export function changePassword(store, currentPassword, newPassword) {
-  const hash = store.getSetting('admin.password_hash');
-  if (!verifyPassword(currentPassword, hash)) throw new HttpError(403, 'Current password is incorrect');
+export function changePassword(store, accountId, currentPassword, newPassword) {
+  const account = store.getAccountForAuth(accountId);
+  if (!account || !account.active) throw new HttpError(401, 'Account is unavailable');
+  if (!verifyPassword(currentPassword, account.password_hash)) throw new HttpError(403, 'Current password is incorrect');
   if (String(newPassword).length < 8) throw new HttpError(400, 'New password must be at least 8 characters');
-  store.setSetting('admin.password_hash', hashPassword(newPassword));
+  const passwordHash = hashPassword(newPassword);
+  store.updateAccount(account.id, { passwordHash });
+  if (account.role === 'owner') store.setSetting('admin.password_hash', passwordHash);
+  store.recordAccessEvent({ actorId: account.id, actorUsername: account.username, action: 'auth.password_changed', targetId: account.id, targetUsername: account.username });
   sess.clear();
 }
 
@@ -57,9 +72,8 @@ export function login(store, username, password, ip) {
   if (gate && gate.until > Date.now() && gate.count >= 8) {
     throw new HttpError(429, 'Too many failed logins. Try again in a few minutes.');
   }
-  const storedUser = store.getSetting('admin.username') ?? config.adminUser;
-  const storedHash = store.getSetting('admin.password_hash');
-  const ok = safeEqual(String(username ?? '').toLowerCase(), String(storedUser).toLowerCase()) && verifyPassword(password, storedHash);
+  const account = store.getAccountForLogin(username);
+  const ok = Boolean(account && account.active && verifyPassword(password, account.password_hash));
   if (!ok) {
     const entry = failures.get(ip) ?? { count: 0, until: 0 };
     entry.count += 1;
@@ -69,8 +83,10 @@ export function login(store, username, password, ip) {
   }
   failures.delete(ip);
   const token = randomToken(32);
-  sess.set(token, { user: storedUser, expires: Date.now() + SESSION_TTL_MS });
-  return { token, user: storedUser };
+  store.setAccountLastLogin(account.id);
+  store.recordAccessEvent({ actorId: account.id, actorUsername: account.username, action: 'auth.login' });
+  sess.set(token, { accountId: account.id, expires: Date.now() + SESSION_TTL_MS });
+  return { token, user: { id: account.id, username: account.username, role: account.role } };
 }
 
 export function logout(token) {
@@ -93,7 +109,7 @@ export function clearSessionCookie(res) {
   res.setHeader('Set-Cookie', `${SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0`);
 }
 
-export function getSession(req) {
+export function getSession(req, store) {
   const cookies = parseCookies(req.headers.cookie ?? '');
   const token = cookies[SESSION_COOKIE];
   if (!token) return null;
@@ -103,29 +119,61 @@ export function getSession(req) {
     sess.delete(token);
     return null;
   }
-  return { ...record, token };
+  const account = store.getAccountForAuth(record.accountId);
+  if (!account || !account.active) {
+    sess.delete(token);
+    return null;
+  }
+  return {
+    token,
+    expires: record.expires,
+    user: { id: account.id, username: account.username, role: account.role },
+  };
 }
 
-/** Middleware: require a valid session. */
+const ROLE_PERMISSIONS = {
+  owner: ['*'],
+  administrator: ['view_dashboard', 'view_audit', 'view_incidents', 'manage_groups', 'manage_security', 'manage_members', 'perform_recovery', 'manage_alerts', 'manage_settings'],
+  moderator: ['view_dashboard', 'view_audit', 'view_incidents', 'perform_recovery', 'manage_alerts'],
+  auditor: ['view_dashboard', 'view_audit', 'view_incidents'],
+};
+
+function requiredPermission(method, pathname) {
+  const path = pathname.replace(/\/$/, '') || '/';
+  if (path.startsWith('/api/admin/')) return 'manage_accounts';
+  if (path === '/api/settings' || path.startsWith('/api/settings/')) return method === 'GET' ? 'manage_settings' : 'manage_settings';
+  if (path === '/api/groups' && method !== 'GET') return 'manage_groups';
+  if (/^\/api\/groups\/\d+$/.test(path) && method !== 'GET') return 'manage_groups';
+  if (/^\/api\/groups\/\d+\/(sync)$/.test(path)) return 'manage_groups';
+  if (/^\/api\/groups\/\d+\/(rank|kick)$/.test(path)) return 'manage_members';
+  if (/^\/api\/groups\/\d+\/(panic|revert-actor|join-gate\/run)$/.test(path)) return 'manage_security';
+  if (/^\/api\/groups\/\d+\/(role-operations\/(preview|execute))$/.test(path)) return 'manage_members';
+  if (/^\/api\/groups\/\d+\/(audit\/\d+\/revert|recovery\/\d+\/restore|recovery\/\d+\/dismiss|incident\/[^/]+\/(preview|execute))$/.test(path)) return 'perform_recovery';
+  if (/^\/api\/alerts\/(\d+\/ack|ack-all)$/.test(path)) return 'manage_alerts';
+  return null;
+}
+
+function hasPermission(user, permission) {
+  const grants = ROLE_PERMISSIONS[user?.role] ?? [];
+  return grants.includes('*') || grants.includes(permission);
+}
+
 export async function requireAuth(ctx, next) {
-  const session = getSession(ctx.req);
+  const session = getSession(ctx.req, ctx.store);
   if (!session) throw new HttpError(401, 'Not signed in');
+  const required = requiredPermission(ctx.method, ctx.pathname);
+  if (required && !hasPermission(session.user, required)) {
+    throw new HttpError(403, 'Your account does not have permission to perform this action');
+  }
   ctx.session = session;
   return next();
 }
 
-/** Middleware: CSRF guard for state-changing requests (SameSite=Lax + header check). */
-export async function csrfGuard(ctx, next) {
-  if (['GET', 'HEAD', 'OPTIONS'].includes(ctx.method)) return next();
-  const origin = ctx.req.headers.origin;
-  const host = ctx.req.headers.host;
-  if (origin && host) {
-    try {
-      if (new URL(origin).host !== host) throw new HttpError(403, 'Cross-origin request blocked');
-    } catch {
-      throw new HttpError(403, 'Invalid origin');
-    }
-  }
+export async function requireOwner(ctx, next) {
+  const session = getSession(ctx.req, ctx.store);
+  if (!session) throw new HttpError(401, 'Not signed in');
+  if (session.user.role !== 'owner') throw new HttpError(403, 'Owner permission required');
+  ctx.session = session;
   return next();
 }
 
