@@ -1096,6 +1096,50 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     sendJson(ctx.res, 200, { ok: true });
   });
 
+  // ---- diagnostics ----
+  r.get('/api/diagnostics', authenticated, async (ctx) => {
+    const db = store.getDatabaseDiagnostics();
+    const intervalSeconds = Math.max(10, Number(monitor.pollIntervalMs) / 1000 || 20);
+    const now = Date.now();
+    const groups = store.listGroups().map((group) => {
+      const lastPolledAt = group.lastPolledAt ?? null;
+      const ageSeconds = lastPolledAt ? Math.max(0, Math.round((now - Date.parse(lastPolledAt)) / 1000)) : null;
+      const status = !group.enabled ? 'disabled'
+        : group.lastError ? 'error'
+        : !lastPolledAt ? 'waiting'
+        : ageSeconds > intervalSeconds * 10 ? 'stale'
+        : 'healthy';
+      return {
+        id: group.id,
+        name: group.name,
+        enabled: group.enabled,
+        status,
+        protectionMode: group.policy.mode,
+        lastPolledAt,
+        ageSeconds,
+        lastError: group.lastError,
+        hasApiKey: Boolean(group.apiKey),
+        hasCookie: Boolean(group.cookie),
+      };
+    });
+    sendJson(ctx.res, 200, {
+      generatedAt: new Date().toISOString(),
+      monitor: {
+        running: Boolean(monitor.running),
+        lastRun: monitor.lastRun,
+        intervalSeconds,
+        actionsSinceStart: monitor.actionsSinceStart,
+        alertsSinceStart: monitor.alertsSinceStart,
+      },
+      database: db,
+      credentialEncryption: {
+        configured: Boolean(process.env.CREDENTIAL_ENCRYPTION_KEY),
+        algorithm: 'AES-256-GCM',
+      },
+      groups,
+    });
+  });
+
   // ---- settings / tokens ----
   r.get('/api/settings', authenticated, async (ctx) => {
     sendJson(ctx.res, 200, {
