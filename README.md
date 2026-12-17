@@ -38,6 +38,9 @@ run yourself.
 | **Member profiles** | Look up a member’s current Open Cloud roles, using numeric user IDs and clearly marking when Roblox omits the full roles list. |
 | **Group snapshots** | Captures member-sync history, labels incomplete syncs, and compares added, removed, and changed visible role assignments. |
 | **Diagnostics** | Reports monitor health, per-group connection status, database integrity, cache counts, and credential-encryption configuration. |
+| **Connection recovery** | Detects rejected credentials, pauses repeated authentication attempts, backs off after interruptions, and surfaces manual reauthentication requirements. | 
+| **Audit deduplication** | Stable fingerprints prevent repeated audit pages, including records with missing actor or target IDs, from creating duplicate live history. | 
+| **Release updater** | Checks stable GitHub releases and supports an owner-run install with a verified database backup, test gate, and code rollback. |
 | **Database backups** | Creates consistent SQLite snapshots, verifies integrity, and applies configurable local retention. |
 | **Scoped API tokens** | Create revocable integration credentials limited to selected groups and read/write scopes, with optional expiration. |
 | **Multi-user access control** | Separate Owner, Administrator, Moderator, and Auditor accounts with server-enforced permissions and an access history. |
@@ -46,6 +49,12 @@ run yourself.
 | **Two-person approvals** | Bulk additive role changes, bulk set-rank, and bulk kicks require a different administrator to review and execute the request. |
 | **Bot API** | Bearer-token REST API so a Discord bot or script can rank people. |
 | **Zero dependencies** | Pure Node.js 22+ (built-in `node:sqlite`, `fetch`, `node:test`). No `npm install` needed. |
+
+## Updates and rollback
+
+Check for a stable release with `npm run update:check`. Stop the running bot and make sure the Git working tree is clean before installing with `npm run update:install`. The updater fetches release tags, creates and verifies a SQLite backup, fast-forwards the current branch only, and runs the test suite. If tests fail, it resets the code to the previous commit. After a successful install, restart the bot.
+
+To roll back the most recent successful code update, run `npm run update:rollback` from the repository root and restart the bot. The database backup is retained separately. Code rollback does not restore the database; do not restore an older database unless you have separately reviewed the data-loss impact. The updater requires Git, npm, a published stable GitHub release, and a clean working tree. It does not modify Roblox credentials or attempt to refresh API keys/cookies.
 
 ## Quick start
 
