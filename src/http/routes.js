@@ -286,7 +286,7 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
       if (!group.apiKey) throw new HttpError(400, 'A valid Open Cloud API key is required for approved bulk set-rank operations');
       const roleId = Number(body.roleId);
       if (!Number.isSafeInteger(roleId) || roleId <= 0) throw new HttpError(400, 'A valid role ID is required');
-      const api = new GroupApi(group);
+      const api = new GroupApi(group, { store });
       const role = (await api.getRoles()).find((item) => item.id === roleId);
       if (!role || role.rank <= 1 || role.rank >= 255) throw new HttpError(400, 'Role not found or not assignable');
       const seen = new Set();
@@ -389,7 +389,7 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
       preview = currentPreview;
     } else if (approval.operation === 'rank') {
       if (!group.apiKey) throw new HttpError(409, 'The Open Cloud API key is no longer configured');
-      const api = new GroupApi(group);
+      const api = new GroupApi(group, { store });
       const role = (await api.getRoles()).find((item) => item.id === Number(approval.payload.roleId));
       const originalRole = approval.preview?.role;
       if (!role || role.rank <= 1 || role.rank >= 255 || !originalRole || originalRole.name !== role.name || Number(originalRole.rank) !== Number(role.rank)) {
@@ -682,6 +682,8 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
         ...g,
         apiKey: g.apiKey ? '••••••••' : null,
         cookie: g.cookie ? '••••••••' : null,
+        oauthRefreshToken: g.oauthRefreshToken ? '••••••••' : null,
+        oauthAccessToken: undefined,
         memberCount: store.countMembers(g.id),
       })),
     );
@@ -698,12 +700,13 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
       name: body.name ?? null,
       apiKey: body.apiKey ?? null,
       cookie: body.cookie ?? null,
+      oauthRefreshToken: body.oauthRefreshToken ?? null,
       webhookUrl: body.webhookUrl ?? null,
       policy: body.policy ?? {},
     });
     // Probe the group so the dashboard shows a name/icon right away.
     try {
-      const info = await new GroupApi(group).getGroupInfo();
+      const info = await new GroupApi(group, { store }).getGroupInfo();
       const icon = await getGroupIcon(groupId).catch(() => null);
       store.updateGroupState(groupId, { name: info?.name ?? null, iconUrl: icon });
     } catch (err) {
@@ -718,8 +721,11 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
       ...group,
       apiKey: group.apiKey ? '••••••••' : null,
       cookie: group.cookie ? '••••••••' : null,
+      oauthRefreshToken: group.oauthRefreshToken ? '••••••••' : null,
+      oauthAccessToken: undefined,
       hasApiKey: Boolean(group.apiKey),
       hasCookie: Boolean(group.cookie),
+      hasOAuth: Boolean(group.oauthRefreshToken),
       memberCount: store.countMembers(group.id),
       roleList: group.roles.sort((a, b) => b.rank - a.rank),
       recovery: store.listRecovery(group.id),
@@ -736,9 +742,14 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
     if (body.webhookUrl !== undefined) patch.webhookUrl = body.webhookUrl || null;
     if (body.apiKey !== undefined && body.apiKey !== '••••••••') patch.apiKey = body.apiKey || null;
     if (body.cookie !== undefined && body.cookie !== '••••••••') patch.cookie = body.cookie || null;
+    if (body.oauthRefreshToken !== undefined && body.oauthRefreshToken !== '••••••••') {
+      patch.oauthRefreshToken = body.oauthRefreshToken || null;
+      patch.oauthAccessToken = null;
+      patch.oauthAccessExpiresAt = null;
+    }
     if (body.policy) patch.policy = sanitizePolicy(body.policy);
     const updated = store.upsertGroup({ id: group.id, ...patch });
-    sendJson(ctx.res, 200, { ...updated, apiKey: updated.apiKey ? '••••••••' : null, cookie: updated.cookie ? '••••••••' : null });
+    sendJson(ctx.res, 200, { ...updated, apiKey: updated.apiKey ? '••••••••' : null, cookie: updated.cookie ? '••••••••' : null, oauthRefreshToken: updated.oauthRefreshToken ? '••••••••' : null, oauthAccessToken: undefined });
   });
 
   r.delete('/api/groups/:id', authenticated, csrfGuard, async (ctx) => {
@@ -874,8 +885,8 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
   const readMemberRoles = async (group, userId) => {
     const id = Number(userId);
     if (!Number.isSafeInteger(id) || id <= 0) throw new HttpError(400, 'Invalid user ID');
-    if (!group.apiKey) throw new HttpError(400, 'An Open Cloud API key is required');
-    const member = await new GroupApi(group).findMembership(id);
+    if (!group.apiKey && !group.oauthRefreshToken && !group.oauthAccessToken) throw new HttpError(400, 'An Open Cloud API key or OAuth authorization is required');
+    const member = await new GroupApi(group, { store }).findMembership(id);
     if (!member) throw new HttpError(404, 'Membership not found');
     const parse = (value) => {
       const match = new RegExp(`^groups/${group.id}/roles/(\\d+)$`).exec(String(value ?? ''));
