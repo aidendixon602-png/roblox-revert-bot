@@ -501,7 +501,9 @@ export class GroupApi {
         const data = await request(build(this.base.apis), { apiKey: this.apiKey });
         return toAuditPage(data);
       } catch (err) {
-        if (!this.cookie) throw err;
+        // Only credential rejection may trigger cookie fallback. Rate limits,
+        // outages and malformed responses must remain visible to the poller.
+        if (!this.cookie || ![401, 403].includes(err.status)) throw err;
       }
     }
     if (this.cookie) {
