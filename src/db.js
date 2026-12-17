@@ -138,6 +138,30 @@ CREATE TABLE IF NOT EXISTS recovery (
   restored_at TEXT
 );
 CREATE INDEX IF NOT EXISTS recovery_status ON recovery (group_id, status);
+
+CREATE TABLE IF NOT EXISTS dashboard_accounts (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  username TEXT NOT NULL COLLATE NOCASE UNIQUE,
+  password_hash TEXT NOT NULL,
+  role TEXT NOT NULL DEFAULT 'auditor',
+  active INTEGER NOT NULL DEFAULT 1,
+  created_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  last_login_at TEXT
+);
+CREATE INDEX IF NOT EXISTS dashboard_accounts_role ON dashboard_accounts (role, active);
+
+CREATE TABLE IF NOT EXISTS access_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  actor_id INTEGER,
+  actor_username TEXT,
+  action TEXT NOT NULL,
+  target_id INTEGER,
+  target_username TEXT,
+  detail TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS access_events_created ON access_events (created_at DESC);
 `;
 
 export const DEFAULT_POLICY = {
@@ -169,6 +193,54 @@ export class Store {
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA);
+  }
+
+  // ---------- dashboard accounts and access history ----------
+  listAccounts() {
+    return this.db.prepare('SELECT id, username, role, active, created_at, updated_at, last_login_at FROM dashboard_accounts ORDER BY created_at ASC, id ASC').all().map((row) => ({ ...row, active: Boolean(row.active) }));
+  }
+
+  getAccountForLogin(username) {
+    return this.db.prepare('SELECT * FROM dashboard_accounts WHERE username = ? COLLATE NOCASE').get(String(username ?? '').trim()) ?? null;
+  }
+
+  getAccountForAuth(id) {
+    return this.db.prepare('SELECT * FROM dashboard_accounts WHERE id = ?').get(Number(id)) ?? null;
+  }
+
+  createAccount({ username, passwordHash, role = 'auditor', active = true }) {
+    const ts = nowIso();
+    const result = this.db.prepare('INSERT INTO dashboard_accounts (username, password_hash, role, active, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?)').run(String(username).trim(), String(passwordHash), String(role), active ? 1 : 0, ts, ts);
+    return this.listAccounts().find((row) => row.id === Number(result.lastInsertRowid)) ?? null;
+  }
+
+  updateAccount(id, patch = {}) {
+    const fields = [];
+    const values = [];
+    if (patch.username !== undefined) { fields.push('username = ?'); values.push(String(patch.username).trim()); }
+    if (patch.passwordHash !== undefined) { fields.push('password_hash = ?'); values.push(String(patch.passwordHash)); }
+    if (patch.role !== undefined) { fields.push('role = ?'); values.push(String(patch.role)); }
+    if (patch.active !== undefined) { fields.push('active = ?'); values.push(patch.active ? 1 : 0); }
+    if (!fields.length) return this.listAccounts().find((row) => row.id === Number(id)) ?? null;
+    fields.push('updated_at = ?');
+    values.push(nowIso(), Number(id));
+    this.db.prepare('UPDATE dashboard_accounts SET ' + fields.join(', ') + ' WHERE id = ?').run(...values);
+    return this.listAccounts().find((row) => row.id === Number(id)) ?? null;
+  }
+
+  setAccountLastLogin(id) {
+    const ts = nowIso();
+    this.db.prepare('UPDATE dashboard_accounts SET last_login_at = ?, updated_at = ? WHERE id = ?').run(ts, ts, Number(id));
+  }
+
+  recordAccessEvent({ actorId = null, actorUsername = null, action, targetId = null, targetUsername = null, detail = null }) {
+    const result = this.db.prepare('INSERT INTO access_events (actor_id, actor_username, action, target_id, target_username, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)').run(actorId === null ? null : Number(actorId), actorUsername, String(action), targetId === null ? null : Number(targetId), targetUsername, detail, nowIso());
+    return Number(result.lastInsertRowid);
+  }
+
+  listAccessEvents(limit = 50) {
+    const bounded = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 50)));
+    return this.db.prepare('SELECT * FROM access_events ORDER BY created_at DESC, id DESC LIMIT ?').all(bounded);
   }
 
   close() {
