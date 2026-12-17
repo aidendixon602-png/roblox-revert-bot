@@ -111,13 +111,13 @@ The endpoint reports observed actions only. Activity volume is not a misconduct 
 
 Bulk additive role changes and bulk kicks are submitted through the two-person approval queue:
 
-- `POST /api/groups/:id/approvals` creates an approval request. Supported operations are `add`, `remove`, and `kick`. Role operations accept up to 25 targets; kick requests accept up to 50. The requester must have `request_approval`.
+- `POST /api/groups/:id/approvals` creates an approval request. Supported operations are `add`, `remove`, `rank`, and `kick`. Add/remove operations accept up to 25 targets, approved set-rank accepts up to 100 targets, and kick requests accept up to 50. The requester must have `request_approval`.
 - `GET /api/approvals?groupId=123&status=pending` lists requests.
 - `POST /api/approvals/:id/approve` approves and executes a request. The approver must have `approve_operations` and must be a different account from the requester.
 - `POST /api/approvals/:id/reject` rejects a pending request.
 - `POST /api/approvals/:id/cancel` lets the original requester cancel a pending request.
 
-Approvals expire after 24 hours. Role previews are regenerated at approval time and role, credentials, membership, and watchlist conditions are rechecked. Bulk role operations are rejected by the normal execute endpoint unless invoked through an approved request. Bulk set-rank is disabled because the set-role API can replace other roles; use additive role operations instead. Bulk kicks require a group cookie with kick permission.
+Approvals expire after 24 hours. Role previews are regenerated at approval time and role, credentials, membership, and watchlist conditions are rechecked. Bulk role operations are rejected by the normal execute endpoint unless invoked through an approved request. Bulk set-rank is also approval-gated. It uses the set-role operation and can replace a member’s other roles, so the preview marks this behavior explicitly. Prefer `add` or `remove` when preserving multiple roles is required. The direct dashboard set-rank endpoint accepts only one member at a time. Bulk kicks require a group cookie with kick permission.
 
 The queue records per-target success, failure, and unknown outcomes. An unknown outcome may mean Roblox applied the write but the response was lost. Verify the member's state on Roblox before considering another attempt. Approval does not bypass Roblox role hierarchy or group permissions.
 
