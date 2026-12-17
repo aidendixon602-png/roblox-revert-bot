@@ -356,6 +356,7 @@ async function renderOverview() {
   // configuration list used by the picker.
   const groupSelect = data.groups.find((g) => g.id === state.groupId) ?? state.groups.find((g) => g.id === state.groupId);
   const critical = data.recentAlerts.filter((a) => a.severity === 'critical' && !a.acknowledged).length;
+  
 
   view.innerHTML = `
     ${
@@ -400,6 +401,7 @@ async function renderOverview() {
       <div class="card">
         <h3>Monitor</h3>
         <p class="muted small">Polling every ${data.monitor.intervalSeconds}s · last run ${timeAgo(data.monitor.lastRun)} · ${data.monitor.alertsSinceStart} alert(s) this session</p>
+        ${data.updates ? `<div class="row-between" style="margin-top:10px;gap:10px"><span class="muted small">Release check: ${data.updates.error ? 'unavailable' : data.updates.updateAvailable ? 'update available: ' + esc(data.updates.latestVersion) : 'up to date'} · ${data.updates.checkedAt ? timeAgo(data.updates.checkedAt) : 'checking'}</span>${state.user?.role === 'owner' ? '<button class="btn btn-sm" id="check-updates">Check now</button>' : ''}</div>${data.updates.updateAvailable && data.updates.releaseUrl ? `<p class="small"><a href="${esc(data.updates.releaseUrl)}" target="_blank" rel="noopener">View stable release</a>. Install from the deployment console after stopping the bot.</p>` : ''}` : ''}
         <div class="section-title" style="margin-top:16px">Recent reverts</div>
         ${
           data.recentReverts.length
