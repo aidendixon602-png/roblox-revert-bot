@@ -83,11 +83,11 @@ export class Monitor {
             status: warning ? 'credential_warning' : 'connected',
             consecutiveFailures: 0,
             lastSuccessAt: new Date().toISOString(),
-            lastError: warning ? 'Open Cloud API key was rejected. Cookie fallback is active; update the API key to restore full protection.' : null,
+            lastError: warning ? 'Open Cloud authentication was rejected for at least one read. Cookie fallback is active; check the key and its group permissions in Settings.' : null,
             nextRetryAt: 0,
             manualActionRequired: warning,
           });
-          this.store.updateGroupState(group.id, { lastError: warning ? 'Open Cloud API key rejected; cookie fallback active. Update the API key to restore full protection.' : null });
+          this.store.updateGroupState(group.id, { lastError: warning ? 'Open Cloud authentication rejected for at least one read; cookie fallback active. Check the key and its group permissions.' : null });
           if (previous.status === 'disconnected' || previous.status === 'reauth_required') {
             logger.info(`Group ${group.id}: Roblox connection recovered.`);
           }
