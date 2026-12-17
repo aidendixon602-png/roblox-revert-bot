@@ -37,6 +37,7 @@ export class UpdateChecker {
 
   start() {
     this.stop();
+    if (process.env.NODE_TEST_CONTEXT) return;
     this.runNow().catch(() => {});
     this.timer = setInterval(() => this.runNow().catch(() => {}), this.intervalMs);
     this.timer.unref?.();
