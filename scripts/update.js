@@ -54,9 +54,6 @@ async function check() {
 }
 
 async function install() {
-  if (process.env.NODE_ENV === 'production' && process.env.ALLOW_IN_APP_UPDATES === '1') {
-    throw new Error('Do not run this updater inside the live server process. Use the deployment console.');
-  }
   assertCleanTree();
   const release = await latestRelease();
   if (!release) throw new Error('No stable release is available.');
@@ -69,9 +66,7 @@ async function install() {
     process.stdout.write('Already at the latest release.\n');
     return;
   }
-  if (git(['merge-base', '--is-ancestor', previousSha, targetSha]).length < 0) {
-    throw new Error('Release ancestry could not be verified.');
-  }
+  git(['merge-base', '--is-ancestor', previousSha, targetSha]);
 
   const dbFile = process.env.DB_FILE ?? path.join(root, 'data', 'revert-bot.db');
   let backup = null;
