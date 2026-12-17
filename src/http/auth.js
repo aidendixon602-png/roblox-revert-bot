@@ -149,6 +149,7 @@ function requiredPermission(method, pathname) {
   const path = pathname.replace(/\/$/, '') || '/';
   if (path.startsWith('/api/admin/')) return 'manage_accounts';
   if (path === '/api/diagnostics') return 'manage_settings';
+  if (path.startsWith('/api/backups')) return 'manage_settings';
   if (path.startsWith('/api/incidents/') && method !== 'GET') return 'manage_incidents';
   if (/^\/api\/groups\/\d+\/approvals$/.test(path)) return 'request_approval';
   if (/^\/api\/approvals\/\d+\/(approve|reject)$/.test(path)) return 'approve_operations';
