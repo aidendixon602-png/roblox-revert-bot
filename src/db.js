@@ -587,6 +587,58 @@ export class Store {
     }
   }
 
+  listBackups() {
+    if (this.file === ':memory:') return [];
+    const backupDir = path.join(path.dirname(this.file), 'backups');
+    if (!fs.existsSync(backupDir)) return [];
+    return fs.readdirSync(backupDir)
+      .filter((name) => /^revert-bot-.*\.db$/.test(name))
+      .map((name) => {
+        const fullPath = path.join(backupDir, name);
+        const stat = fs.statSync(fullPath);
+        return { name, sizeBytes: stat.size, createdAt: stat.mtime.toISOString() };
+      })
+      .sort((a, b) => b.createdAt.localeCompare(a.createdAt));
+  }
+
+  createBackup({ retention = 10 } = {}) {
+    if (this.file === ':memory:') throw new Error('In-memory databases cannot be backed up');
+    const backupDir = path.join(path.dirname(this.file), 'backups');
+    fs.mkdirSync(backupDir, { recursive: true, mode: 0o700 });
+    const stamp = new Date().toISOString().replace(/[-:]/g, '').replace('.', '');
+    let name = 'revert-bot-' + stamp + '.db';
+    let destination = path.join(backupDir, name);
+    let suffix = 1;
+    while (fs.existsSync(destination)) {
+      name = 'revert-bot-' + stamp + '-' + suffix++ + '.db';
+      destination = path.join(backupDir, name);
+    }
+    const escapedPath = destination.replaceAll("'", "''");
+    this.db.exec("VACUUM INTO '" + escapedPath + "'");
+    try {
+      const check = new DatabaseSync(destination);
+      let healthy = false;
+      try {
+        const rows = check.prepare('PRAGMA quick_check').all();
+        healthy = rows.length === 1 && Object.values(rows[0])[0] === 'ok';
+      } finally {
+        check.close();
+      }
+      if (!healthy) throw new Error('Backup integrity check did not return ok');
+      fs.chmodSync(destination, 0o600);
+    } catch (err) {
+      try { fs.rmSync(destination, { force: true }); } catch { /* Preserve the original error. */ }
+      throw err;
+    }
+    const keep = Math.max(1, Math.min(100, Math.trunc(Number(retention) || 10)));
+    const backups = this.listBackups();
+    for (const stale of backups.slice(keep)) {
+      fs.rmSync(path.join(backupDir, stale.name), { force: true });
+    }
+    const stat = fs.statSync(destination);
+    return { name, sizeBytes: stat.size, createdAt: stat.mtime.toISOString(), integrity: 'ok' };
+  }
+
   getDatabaseDiagnostics() {
     let integrity = 'unknown';
     let integrityDetails = [];
