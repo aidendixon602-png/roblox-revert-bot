@@ -8,6 +8,7 @@ import {
   getSession,
   requireAuth,
   requireOwner,
+  revokeAccountSessions,
   csrfGuard,
   changePassword,
   ensureApiToken,
@@ -123,6 +124,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     }
     if (body.active === false && current.active && current.id === ctx.session.user.id) throw new HttpError(400, 'You cannot deactivate your own account');
     const updated = store.updateAccount(id, patch);
+    if (patch.passwordHash !== undefined || patch.active === false) revokeAccountSessions(id);
     const changed = Object.keys(patch).filter((key) => key !== 'passwordHash');
     store.recordAccessEvent({
       actorId: ctx.session.user.id,
@@ -932,14 +934,14 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
   // ---- settings / tokens ----
   r.get('/api/settings', authenticated, async (ctx) => {
     sendJson(ctx.res, 200, {
-      apiToken: ensureApiToken(store),
+      apiToken: ctx.session.user.role === 'owner' ? ensureApiToken(store) : null,
       pollIntervalSeconds: Math.round(monitor.pollIntervalMs / 1000),
       passwordFromEnvironment: Boolean(config.adminPassword),
       defaults: DEFAULT_POLICY,
     });
   });
 
-  r.post('/api/settings/token/rotate', authenticated, csrfGuard, async (ctx) => {
+  r.post('/api/settings/token/rotate', authenticated, ownerOnly, csrfGuard, async (ctx) => {
     const token = `rb_${randomToken(24)}`;
     store.setSetting('api.token', token);
     sendJson(ctx.res, 200, { apiToken: token });
