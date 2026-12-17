@@ -32,13 +32,13 @@ run yourself.
 | **Audit log viewer** | Every action Roblox records, searchable and filterable, with one-click revert. CSV export. |
 | **Revert engine** | Restores the previous role from an audited `ChangeRank`. Restores kicked members via the recovery queue (Roblox has no un-kick API — see below). |
 | **Panic button** | Reverts *everything* in the last N minutes that wasn't done by a trusted actor. |
-| **Re-ranking** | Single or bulk rank up to 100 users at once, by username or user id. Kick from the member list. |
+| **Re-ranking** | Single-member ranking is immediate. Bulk set-rank requests go through a second-administrator approval; bulk kicks use the same queue. |
 | **Protection policy** | Per-group thresholds, trusted actors, watch list, dry-run mode, auto-revert on/off. |
 | **Recovery queue** | Members removed during a raid are tracked so you can put them back. |
 | **Multi-user access control** | Separate Owner, Administrator, Moderator, and Auditor accounts with server-enforced permissions and an access history. |
 | **Incident Center** | Correlates repeated detections into persistent incidents with timelines, responder notes, and resolution states. |
 | **Staff activity** | Audit-backed summaries of staff actions, rank changes, removals, flagged events, and reverts. |
-| **Two-person approvals** | Bulk additive role changes and bulk kicks require a different administrator to review and execute the request. |
+| **Two-person approvals** | Bulk additive role changes, bulk set-rank, and bulk kicks require a different administrator to review and execute the request. |
 | **Bot API** | Bearer-token REST API so a Discord bot or script can rank people. |
 | **Zero dependencies** | Pure Node.js 22+ (built-in `node:sqlite`, `fetch`, `node:test`). No `npm install` needed. |
 
@@ -217,7 +217,7 @@ Available incident statuses are Open, Investigating, Contained, Resolved, and Fa
 
 ## Two-person approvals
 
-Bulk additive role changes and bulk kicks must be submitted to the **Approvals** queue. The requester cannot approve their own request. A different Administrator or Owner reviews the operation, and the system rebuilds the role preview and rechecks the target list, membership, credentials, role details, and watchlist before executing. Requests expire after 24 hours. Bulk set-rank is disabled because it may replace other roles; use additive role operations instead.
+Bulk additive role changes, bulk set-rank, and bulk kicks must be submitted to the **Approvals** queue. The requester cannot approve their own request. A different Administrator or Owner reviews the operation, and the system rebuilds the role preview and rechecks the target list, membership, credentials, role details, and watchlist before executing. Requests expire after 24 hours. Set-rank can replace a member’s other roles, so the approval preview displays a warning. Use additive role operations whenever you need to preserve multi-role memberships.
 
 **Staff activity** summarizes actions already present in the Roblox audit cache. It reports rank changes, removals, flagged actions, reverts, and last activity. High activity is a review signal, not proof of misconduct.
 
