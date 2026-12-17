@@ -63,15 +63,20 @@ function cookieHeader(cookie) {
  * translation of Roblox's error bodies into readable messages.
  */
 export async function request(url, options = {}) {
-  const { method = 'GET', body, apiKey, cookie, retries = 3, accept = 'application/json' } = options;
+  const { method = 'GET', body, form, apiKey, cookie, oauthAccessToken, retries = 3, accept = 'application/json' } = options;
   const host = new URL(url).host;
   const headers = {
     Accept: accept,
     'User-Agent': config.userAgent,
   };
-  if (body !== undefined) headers['Content-Type'] = 'application/json';
+  if (form !== undefined) headers['Content-Type'] = 'application/x-www-form-urlencoded';
+  else if (body !== undefined) headers['Content-Type'] = 'application/json';
   if (apiKey) headers['x-api-key'] = apiKey;
+  if (oauthAccessToken) headers.Authorization = 'Bearer ' + oauthAccessToken;
   if (cookie) headers.Cookie = cookieHeader(cookie);
+  const payload = form !== undefined
+    ? (form instanceof URLSearchParams ? form.toString() : new URLSearchParams(form).toString())
+    : body === undefined ? undefined : JSON.stringify(body);
 
   let lastError;
   for (let attempt = 0; attempt <= retries; attempt += 1) {
@@ -81,7 +86,7 @@ export async function request(url, options = {}) {
       response = await fetch(url, {
         method,
         headers,
-        body: body === undefined ? undefined : JSON.stringify(body),
+        body: payload,
         signal: AbortSignal.timeout(20_000),
       });
     } catch (err) {
@@ -97,22 +102,15 @@ export async function request(url, options = {}) {
 
     const text = await response.text();
     let data = null;
-    try {
-      data = text ? JSON.parse(text) : null;
-    } catch {
-      data = text;
-    }
+    try { data = text ? JSON.parse(text) : null; }
+    catch { data = text; }
 
     if (response.ok) return data;
-
     const status = response.status;
     const message = extractRobloxError(data, status);
-
-    // Retryable: rate limits and Roblox 5xx hiccups.
     const retryable = status === 429 || status === 500 || status === 502 || status === 503 || status === 504;
     lastError = new RobloxError(message, { status, code: data?.code, body: data, url });
     if (!retryable || attempt === retries) throw lastError;
-
     const retryAfter = Number(response.headers.get('retry-after'));
     const backoff = Number.isFinite(retryAfter) && retryAfter > 0 ? retryAfter * 1000 : 500 * 2 ** attempt;
     await sleep(Math.min(backoff, 15_000));
@@ -240,11 +238,116 @@ export function actionLabel(actionType) {
 // ---------------------------------------------------------------------------
 
 export class GroupApi {
-  constructor(group) {
+  constructor(group, { store = null } = {}) {
     this.groupId = Number(group.id);
     this.apiKey = group.apiKey || null;
     this.cookie = group.cookie || null;
+    this.oauthAccessToken = group.oauthAccessToken || null;
+    this.oauthRefreshToken = group.oauthRefreshToken || null;
+    this.oauthAccessExpiresAt = group.oauthAccessExpiresAt || null;
+    this.oauthStatus = group.oauthStatus || 'not_configured';
+    this.store = store;
+    this._oauthRefreshPromise = null;
     this.base = config.baseUrls;
+  }
+
+  get canWriteCloud() {
+    return Boolean(this.apiKey || this.oauthAccessToken || this.oauthRefreshToken);
+  }
+
+  get canCookie() {
+    return Boolean(this.cookie);
+  }
+
+  async getOAuthAccessToken({ forceRefresh = false } = {}) {
+    const expires = Date.parse(this.oauthAccessExpiresAt ?? '');
+    if (!forceRefresh && this.oauthAccessToken && Number.isFinite(expires) && expires - Date.now() > 90_000) {
+      return this.oauthAccessToken;
+    }
+    if (!this.oauthRefreshToken) {
+      if (this.oauthAccessToken && (!Number.isFinite(expires) || expires > Date.now())) return this.oauthAccessToken;
+      return null;
+    }
+    if (!config.robloxOAuthClientId || !config.robloxOAuthClientSecret) {
+      this.markOAuthState('manual_required', 'OAuth refresh credentials are not configured. Set ROBLOX_OAUTH_CLIENT_ID and ROBLOX_OAUTH_CLIENT_SECRET.');
+      throw new RobloxError('Roblox OAuth refresh requires ROBLOX_OAUTH_CLIENT_ID and ROBLOX_OAUTH_CLIENT_SECRET.', { status: 401, code: 'oauth_client_missing' });
+    }
+    if (this._oauthRefreshPromise) return this._oauthRefreshPromise;
+    this._oauthRefreshPromise = (async () => {
+      const form = new URLSearchParams({
+        grant_type: 'refresh_token',
+        refresh_token: this.oauthRefreshToken,
+        client_id: config.robloxOAuthClientId,
+        client_secret: config.robloxOAuthClientSecret,
+      });
+      let data;
+      try {
+        // Refresh tokens are single-use. Never auto-retry an ambiguous refresh request.
+        data = await request(`${this.base.apis}/oauth/v1/token`, { method: 'POST', form, retries: 0 });
+      } catch (err) {
+        const status = err.status === 400 || err.status === 401 ? 'manual_required' : 'refresh_uncertain';
+        this.markOAuthState(status, status === 'manual_required'
+          ? 'Roblox rejected the refresh token. Reauthorization is required.'
+          : 'OAuth refresh could not be confirmed. The single-use refresh token may have rotated; verify authorization before retrying.');
+        throw err;
+      }
+      if (!data?.access_token || !data?.refresh_token || !Number.isFinite(Number(data.expires_in))) {
+        this.markOAuthState('manual_required', 'Roblox returned an incomplete token refresh response. Reauthorization is required.');
+        throw new RobloxError('Roblox OAuth refresh returned an incomplete token response.', { status: 502, code: 'oauth_invalid_response' });
+      }
+      this.oauthAccessToken = data.access_token;
+      this.oauthRefreshToken = data.refresh_token;
+      this.oauthAccessExpiresAt = new Date(Date.now() + Number(data.expires_in) * 1000).toISOString();
+      if (this.store) {
+        this.store.upsertGroup({
+          id: this.groupId,
+          oauthAccessToken: this.oauthAccessToken,
+          oauthRefreshToken: this.oauthRefreshToken,
+          oauthAccessExpiresAt: this.oauthAccessExpiresAt,
+        });
+      }
+      this.markOAuthState('valid', 'OAuth access token refreshed successfully.');
+      return this.oauthAccessToken;
+    })().finally(() => { this._oauthRefreshPromise = null; });
+    return this._oauthRefreshPromise;
+  }
+
+  markOAuthState(status, detail) {
+    this.oauthStatus = status;
+    this.store?.updateGroupState(this.groupId, {
+      oauthStatus: status,
+      authStatus: status === 'manual_required' ? 'manual_required' : undefined,
+      authDetail: detail,
+      lastAuthCheckedAt: new Date().toISOString(),
+    });
+  }
+
+  async cloudRequest(url, options = {}) {
+    if (this.apiKey) {
+      try {
+        return await request(url, { ...options, apiKey: this.apiKey });
+      } catch (err) {
+        if (![401, 403].includes(err.status) || !this.oauthRefreshToken && !this.oauthAccessToken) throw err;
+        this.store?.updateGroupState(this.groupId, {
+          apiKeyStatus: 'invalid',
+          authStatus: 'degraded',
+          authDetail: 'Open Cloud API key was rejected. Trying the configured OAuth authorization.',
+          lastAuthCheckedAt: new Date().toISOString(),
+        });
+      }
+    }
+    const accessToken = await this.getOAuthAccessToken();
+    if (!accessToken) {
+      throw new RobloxError('No valid Open Cloud API key or refreshable OAuth authorization is configured.', { status: 401 });
+    }
+    try {
+      return await request(url, { ...options, oauthAccessToken: accessToken });
+    } catch (err) {
+      if (err.status === 401 || err.status === 403) {
+        this.markOAuthState('manual_required', 'Roblox rejected the OAuth access token. Reauthorization is required.');
+      }
+      throw err;
+    }
   }
 
   get canWriteCloud() {
