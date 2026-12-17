@@ -14,8 +14,7 @@ function git(args) {
   return execFileSync('git', args, { cwd: root, encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] }).trim();
 }
 function npmTest() {
-  const command = process.platform === 'win32' ? 'npm.cmd' : 'npm';
-  execFileSync(command, ['test'], { cwd: root, stdio: 'inherit' });
+  execFileSync(process.execPath, ['--test'], { cwd: root, stdio: 'inherit' });
 }
 async function latestRelease() {
   const response = await fetch(releaseUrl, {
