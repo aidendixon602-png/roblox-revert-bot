@@ -110,7 +110,7 @@ export class Monitor {
       } catch (err) {
         // Old opaque cursors can expire. Restart from the current head page;
         // fingerprints make this safe, while authentication failures remain fatal.
-        if ([400, 404].includes(err.status) && cursor !== head.next) {
+        if ([400, 404].includes(err.status) && state?.backfill_cursor && !cursorReset && cursor !== head.next) {
           cursor = head.next || null;
           cursorReset = true;
           seenCursors.clear();
@@ -140,7 +140,6 @@ export class Monitor {
       const time = Date.parse(entry.createdAt);
       return Number.isFinite(time) && time > latest ? time : latest;
     }, Date.parse(state?.last_imported_at ?? '') || 0);
-    const authMethods = [...new Set([head, ...[]].map((page) => page.authMethod).filter(Boolean))];
     return {
       stream,
       entries,
@@ -150,7 +149,6 @@ export class Monitor {
       authMethod: head.authMethod ?? 'unknown',
       apiKeyRejected: Boolean(head.apiKeyRejected || api.apiKeyInvalid),
       cursorReset,
-      authMethods,
     };
   }
 
@@ -215,47 +213,54 @@ export class Monitor {
     }
 
     const latestGroup = this.store.getGroup(group.id);
-    const cookieFallback = streamResults.some((result) => result.authMethod === 'cookie' || result.apiKeyRejected);
-    const nowIso = new Date().toISOString();
-    const authDetail = cookieFallback
-      ? 'The Open Cloud API key was rejected. Audit reads are continuing through the saved cookie; replace the API key manually to restore full Open Cloud access.'
-      : usedPublicFallback
-        ? 'Private roles were unavailable. Read-only protection is active; automated role reverts are paused.'
-        : api.oauthStatus === 'valid'
-          ? 'Open Cloud OAuth authorization is active and refreshed automatically when needed.'
-          : null;
-    const connectionStatus = cookieFallback || usedPublicFallback ? 'degraded' : 'healthy';
+    const auditUsedCookie = streamResults.some((result) => result.authMethod === 'cookie');
+    const keyRejected = Boolean(apiKeyRejected || streamResults.some((result) => result.apiKeyRejected));
+    const publicRoleFallback = Boolean(usedPublicFallback);
     const backfilling = streamResults.some((result) => result.nextCursor);
+    const nowIso = new Date().toISOString();
+    let authDetail = null;
+    if (keyRejected) {
+      authDetail = auditUsedCookie
+        ? 'The Open Cloud API key was rejected. Audit reads are continuing through the saved cookie. Replace the API key manually to restore full Open Cloud access.'
+        : 'The Open Cloud API key was rejected by Roblox. Replace it manually to restore Open Cloud access.';
+    } else if (publicRoleFallback) {
+      authDetail = 'Private roles were unavailable. Public roles are being used for read-only monitoring; automated reverts are paused.';
+    } else if (!group.apiKey && auditUsedCookie) {
+      authDetail = 'Audit reads are using the saved Roblox cookie. An Open Cloud API key is recommended for full Open Cloud access.';
+    } else if (api.oauthStatus === 'valid') {
+      authDetail = 'Open Cloud OAuth authorization is active and refreshes automatically when supported.';
+    }
+    const connectionStatus = keyRejected || publicRoleFallback ? 'degraded' : auditUsedCookie ? 'limited' : 'healthy';
     this.store.updateGroupState(group.id, {
       lastPolledAt: nowIso,
       lastSuccessfulAuditAt: nowIso,
-      lastError: cookieFallback || usedPublicFallback ? authDetail : null,
-      authStatus: cookieFallback || usedPublicFallback ? 'degraded' : 'valid',
+      lastError: keyRejected || publicRoleFallback ? authDetail : null,
+      authStatus: keyRejected || publicRoleFallback ? 'degraded' : group.apiKey || group.oauthRefreshToken ? 'valid' : 'limited',
       authDetail,
-      apiKeyStatus: apiKeyRejected ? 'invalid' : group.apiKey ? 'valid' : 'not_configured',
-      cookieStatus: streamResults.some((result) => result.authMethod === 'cookie') ? 'valid' : group.cookie ? 'configured' : 'not_configured',
+      apiKeyStatus: keyRejected ? 'invalid' : group.apiKey ? 'valid' : 'not_configured',
+      cookieStatus: auditUsedCookie ? 'valid' : group.cookie ? (group.cookieStatus === 'invalid' ? 'invalid' : 'configured') : 'not_configured',
       oauthStatus: api.oauthStatus ?? (group.oauthRefreshToken ? 'configured' : 'not_configured'),
       connectionStatus,
-      connectionDetail: authDetail,
+      connectionDetail: authDetail ?? 'Roblox endpoints are reachable.',
       lastAuthCheckedAt: nowIso,
       lastSyncStatus: backfilling ? 'backfilling' : 'complete',
       lastSyncDetail: `${streamResults.length} audit stream(s), ${inserted.length} new event(s), ${allEntries.length} fetched row(s)${backfilling ? '; older pages remain' : ''}`,
       pollFailureCount: 0,
       nextPollAt: new Date(Date.now() + this.pollIntervalMs).toISOString(),
+      lastLogAt: inserted.length || group.connectionStatus !== connectionStatus ? nowIso : group.lastLogAt,
     });
 
-    if (apiKeyRejected || usedPublicFallback) {
-      const previous = group.authStatus;
-      if (previous !== 'degraded') logger.warn(`Group ${group.id}: Open Cloud access is degraded; audit continuity is using the available read-only fallback.`);
-    } else if (group.connectionStatus !== 'healthy') {
-      logger.info(`Group ${group.id}: Roblox API connection recovered and audit synchronization is current.`);
+    if (keyRejected || publicRoleFallback) {
+      if (group.connectionStatus !== 'degraded') logger.warn(`Group ${group.id}: Open Cloud access is degraded; audit continuity is using the available read-only fallback.`);
+    } else if (group.connectionStatus !== connectionStatus) {
+      logger.info(`Group ${group.id}: Roblox API connection recovered; audit synchronization is ${connectionStatus}.`);
     }
-
     if (inserted.length) logger.info(`Group ${group.id}: imported ${inserted.length} new audited action(s); ${allEntries.length - inserted.length} duplicate(s) ignored.`);
 
-    const hydrated = usedPublicFallback && latestGroup.policy.mode === 'revert'
+    const hydrated = publicRoleFallback && latestGroup.policy.mode === 'revert'
       ? { ...latestGroup, policy: { ...latestGroup.policy, mode: 'alert' } }
       : latestGroup;
+    const ownerId = await this.resolveOwnerId(hydrated).catch(() => null);
 
     // New records are imported atomically. Unprocessed records stay queued and
     // are retried after detection failures without being re-imported.
@@ -279,7 +284,7 @@ export class Monitor {
           createdAt: row.created_at,
         };
         entry = { ...entry, id: row.id, row };
-        await this.handleEntry({ group: hydrated, entry, rolesById, ownerId: null });
+        await this.handleEntry({ group: hydrated, entry, rolesById, ownerId });
         this.store.markActionProcessed(row.id);
       } catch (err) {
         processingFailures += 1;
@@ -287,14 +292,11 @@ export class Monitor {
       }
     }
     if (processingFailures) {
-      logger.warn(`Group ${group.id}: ${processingFailures} action(s) remain queued for detection retry.`);
-    }
-
-    const ownerId = await this.resolveOwnerId(hydrated).catch(() => null);
-    // Re-check unprocessed records with owner-aware detection on the next cycle.
-    if (ownerId) {
-      // Records already marked processed above are not replayed; owner lookup is
-      // only used for future entries.
+      const sameError = group.lastSyncStatus === 'partial' && group.lastSyncDetail === `${processingFailures} audit action(s) still need detection processing.`;
+      const lastLog = Date.parse(group.lastLogAt ?? '');
+      if (!sameError || !Number.isFinite(lastLog) || Date.now() - lastLog >= this.failureLogWindowMs) {
+        logger.warn(`Group ${group.id}: ${processingFailures} action(s) remain queued for detection retry.`);
+      }
     }
 
     const clusterFindings = evaluateCluster({
