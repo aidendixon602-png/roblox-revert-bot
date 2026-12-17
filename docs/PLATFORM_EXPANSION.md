@@ -107,7 +107,7 @@ Replay must be read-only. It must never call Roblox write endpoints, create exec
 
 ## Release 1.3: Group snapshots and advanced member directory
 
-**Status:** Snapshot capture after member sync and read-only comparison of recorded members/visible role fields are implemented in the current expansion branch. Additive restoration and full multi-role membership capture remain planned.
+**Status:** Snapshot capture after member sync and read-only comparison of recorded members/visible role fields are implemented. The Members page also exposes current Open Cloud role details per member and marks omitted role arrays. Additive restoration, full account metadata, and full multi-role snapshot capture remain planned.
 
 ### Group snapshots
 
@@ -126,7 +126,7 @@ Restoration must be additive and previewed. For each target, show the current ro
 Improve the existing member page with:
 - Numeric user ID as the primary identity.
 - Username and display name.
-- Current observed roles, including multi-role membership when returned by Roblox.
+- Current observed roles, including multi-role membership when returned by Roblox (the current profile view displays this response and marks omitted role arrays).
 - Group join date where Roblox provides it.
 - Account age where available and clearly labelled as an estimate/source field.
 - Watchlist/protected status.
