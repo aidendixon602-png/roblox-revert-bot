@@ -178,6 +178,8 @@ Requirements:
 
 ## Release 1.5: Security, reliability, and operations
 
+**Status:** A read-only diagnostics endpoint and dashboard page are implemented, including SQLite quick-check, monitor status, configured group connection metadata, and encryption-key status. Scheduled backups, restore validation, scoped API tokens, and advanced delivery diagnostics remain planned.
+
 ### Credential protection
 
 The current database stores Roblox credentials locally without encryption. Add authenticated encryption at rest using a dedicated key supplied outside the database (environment variable or protected secret file).
