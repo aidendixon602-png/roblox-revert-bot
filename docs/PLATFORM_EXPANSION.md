@@ -107,6 +107,8 @@ Replay must be read-only. It must never call Roblox write endpoints, create exec
 
 ## Release 1.3: Group snapshots and advanced member directory
 
+**Status:** Snapshot capture after member sync and read-only comparison of recorded members/visible role fields are implemented in the current expansion branch. Additive restoration and full multi-role membership capture remain planned.
+
 ### Group snapshots
 
 Take operator-triggered and scheduled snapshots of cached group membership and role assignments. Store:
