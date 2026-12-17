@@ -20,5 +20,16 @@ jobs:
           node-version: "22"
       - name: Run test suite
         run: npm test
+      - name: Start demo dashboard
+        run: |
+          DEMO=1 HOST=127.0.0.1 PORT=8080 ADMIN_USER=admin ADMIN_PASSWORD=demo12345 node src/server.js > /tmp/revert-bot-server.log 2>&1 &
+          for attempt in $(seq 1 30); do
+            if curl --fail --silent http://127.0.0.1:8080/api/health > /dev/null; then
+              exit 0
+            fi
+            sleep 1
+          done
+          cat /tmp/revert-bot-server.log
+          exit 1
       - name: Smoke-test dashboard views
-        run: node scripts/ui-smoke.js
+        run: node scripts/ui-smoke.js http://127.0.0.1:8080 admin demo12345
