@@ -118,16 +118,14 @@ test('rank changes a single member through the mock API', async () => {
   assert.deepEqual(mockRoblox.state.rankCalls.at(-1), { userId: 1, roleId: 3 });
 });
 
-test('bulk rank handles mixed success and failure', async () => {
+test('bulk set-rank cannot bypass the approval queue', async () => {
   const res = await api('/api/groups/555/rank', {
     method: 'POST',
     body: { users: [{ userId: 2 }, 'not a valid username!!'], rank: 5 },
   });
-  assert.equal(res.status, 200);
+  assert.equal(res.status, 403);
   const data = await res.json();
-  assert.equal(data.results.filter((r) => r.ok).length, 1);
-  assert.equal(data.results.filter((r) => !r.ok).length, 1);
-  assert.match(data.results.find((r) => !r.ok).error, /Invalid user entry/);
+  assert.match(data.error, /second administrator approval/i);
 });
 
 test('rank rejects an unknown role', async () => {
