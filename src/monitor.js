@@ -182,8 +182,9 @@ export class Monitor {
       err.status = 502;
       throw err;
     }
-    if (!usedPublicFallback) this.store.replaceRoles(group.id, fresh);
-    const roles = usedPublicFallback ? fresh : this.store.listRoles(group.id).map((role) => ({ ...role, id: role.role_id }));
+    // Use the fresh role response for this cycle, but don't persist it until
+    // every audit stream has completed successfully.
+    const roles = fresh;
     const rolesById = rolesByRankMap(roles);
 
     // Fetch every stream before committing anything. A 401/403 from any
@@ -194,6 +195,7 @@ export class Monitor {
       streamResults.push(await this.fetchAuditStream(api, group, stream));
     }
 
+    if (!usedPublicFallback) this.store.replaceRoles(group.id, fresh);
     const allEntries = [];
     for (const result of streamResults) allEntries.push(...result.entries);
     allEntries.sort((a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt));
@@ -291,11 +293,13 @@ export class Monitor {
         this.store.markActionProcessingError(row.id, err.message);
       }
     }
+    let processingLogAt = group.lastLogAt;
     if (processingFailures) {
       const sameError = group.lastSyncStatus === 'partial' && group.lastSyncDetail === `${processingFailures} audit action(s) still need detection processing.`;
       const lastLog = Date.parse(group.lastLogAt ?? '');
       if (!sameError || !Number.isFinite(lastLog) || Date.now() - lastLog >= this.failureLogWindowMs) {
         logger.warn(`Group ${group.id}: ${processingFailures} action(s) remain queued for detection retry.`);
+        processingLogAt = new Date().toISOString();
       }
     }
 
@@ -319,6 +323,7 @@ export class Monitor {
       lastSyncDetail: processingFailures
         ? `${processingFailures} audit action(s) still need detection processing.`
         : `${streamResults.length} audit stream(s) synchronized successfully.`,
+      lastLogAt: processingLogAt,
     });
     return {
       readOnlyFallback: usedPublicFallback,
@@ -330,7 +335,7 @@ export class Monitor {
   }
 
   async handleEntry({ group, entry, rolesById, ownerId }) {
-    if (!['ChangeRank', 'RemoveMember', 'BanMember', 'JoinGroup', 'AcceptJoinRequest', 'UpdateRolesetRank', 'DeleteRoleset'].includes(entry.actionType)) {
+    if (!['ChangeRank', 'RemoveMember', 'BanMember', 'JoinGroup', 'LeaveGroup', 'AcceptJoinRequest', 'UpdateRolesetRank', 'DeleteRoleset'].includes(entry.actionType)) {
       return;
     }
     const findings = evaluateEntry({ entry, group, store: this.store, rolesByRank: rolesById, ownerId });
