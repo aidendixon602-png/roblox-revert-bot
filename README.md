@@ -52,7 +52,7 @@ run yourself.
 
 ## Updates and rollback
 
-Check for a stable release with `npm run update:check`. Stop the running bot and make sure the Git working tree is clean before installing with `npm run update:install`. The updater fetches release tags, creates and verifies a SQLite backup, fast-forwards the current branch only, and runs the test suite. If tests fail, it resets the code to the previous commit. After a successful install, restart the bot.
+The dashboard also checks stable releases in the background every six hours and lets the Owner request an immediate check. Check manually with `npm run update:check`. Stop the running bot and make sure the Git working tree is clean before installing with `npm run update:install`. The updater fetches release tags, creates and verifies a SQLite backup, fast-forwards the current branch only, and runs the test suite. If tests fail, it resets the code to the previous commit. After a successful install, restart the bot.
 
 To roll back the most recent successful code update, run `npm run update:rollback` from the repository root and restart the bot. The database backup is retained separately. Code rollback does not restore the database; do not restore an older database unless you have separately reviewed the data-loss impact. The updater requires Git, npm, a published stable GitHub release, and a clean working tree. It does not modify Roblox credentials or attempt to refresh API keys/cookies.
 
