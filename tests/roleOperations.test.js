@@ -215,3 +215,33 @@ test('bulk role changes require a different administrator approval', async () =>
   const directBulk = await execute(root, directPlan.previewId);
   assert.equal(directBulk.status, 403);
 });
+
+
+test('bulk kicks require a second administrator approval', async () => {
+  const requestRes = await request('/api/groups/555/approvals', {
+    body: { operation: 'kick', users: [1, 2] },
+  });
+  assert.equal(requestRes.status, 201);
+  const approvalId = (await requestRes.json()).approval.id;
+
+  const selfApproval = await request('/api/approvals/' + approvalId + '/approve', { body: {} });
+  assert.equal(selfApproval.status, 403);
+  assert.equal(mock.state.kickCalls.length, 0);
+
+  const login = await fetch(`${origin}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'second.admin', password: 'secondary-password-123' }),
+  });
+  assert.equal(login.status, 200);
+  const secondCookie = login.headers.get('set-cookie').split(';')[0];
+
+  const approved = await request('/api/approvals/' + approvalId + '/approve', {
+    auth: secondCookie,
+    body: { note: 'Kick request reviewed.' },
+  });
+  assert.equal(approved.status, 200);
+  const result = await approved.json();
+  assert.equal(result.approval.status, 'completed');
+  assert.deepEqual(mock.state.kickCalls.map((entry) => entry.userId).sort(), [1, 2]);
+});
