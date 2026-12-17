@@ -1437,6 +1437,7 @@ async function renderSettings() {
           : ''
       }
 
+      ${state.user?.role === 'owner' ? `
       <div class="card">
         <h3>Bot API token</h3>
         <p class="muted small">Use this to rank members from a Discord bot or script. Send it as <code>Authorization: Bearer &lt;token&gt;</code>.</p>
@@ -1449,7 +1450,7 @@ async function renderSettings() {
   -H "Authorization: Bearer $TOKEN" \\
   -H "Content-Type: application/json" \\
   -d '{"groupId": ${state.groupId ?? 0}, "username": "Builderman", "rank": 5}'</pre>
-      </div>
+      </div>      ` : ''}
 
       <div class="card">
         <h3>Poll interval</h3>
@@ -1555,12 +1556,12 @@ async function renderSettings() {
     });
   }
 
-  $('#copy-token').addEventListener('click', async () => {
+  if ($('#copy-token')) $('#copy-token').addEventListener('click', async () => {
     await navigator.clipboard.writeText($('#api-token').value);
     toast('Token copied', 'success');
   });
 
-  $('#rotate-token').addEventListener('click', async () => {
+  if ($('#rotate-token')) $('#rotate-token').addEventListener('click', async () => {
     if (!confirm('Rotate the bot API token? Existing bots and scripts will stop working until updated.')) return;
     try {
       const result = await api('/api/settings/token/rotate', { method: 'POST', body: {} });
