@@ -162,6 +162,41 @@ CREATE TABLE IF NOT EXISTS access_events (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS access_events_created ON access_events (created_at DESC);
+
+CREATE TABLE IF NOT EXISTS incidents (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id INTEGER NOT NULL,
+  incident_key TEXT NOT NULL,
+  severity TEXT NOT NULL DEFAULT 'warning',
+  title TEXT NOT NULL,
+  detail TEXT,
+  status TEXT NOT NULL DEFAULT 'open',
+  actor_id INTEGER,
+  target_id INTEGER,
+  assigned_to INTEGER,
+  assigned_username TEXT,
+  resolution TEXT,
+  first_seen TEXT NOT NULL,
+  last_seen TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  resolved_at TEXT
+);
+CREATE INDEX IF NOT EXISTS incidents_group_updated ON incidents (group_id, updated_at DESC);
+CREATE INDEX IF NOT EXISTS incidents_status ON incidents (status, severity, updated_at DESC);
+CREATE UNIQUE INDEX IF NOT EXISTS incidents_active_key ON incidents (group_id, incident_key)
+  WHERE status IN ('open', 'investigating', 'contained');
+
+CREATE TABLE IF NOT EXISTS incident_events (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  incident_id INTEGER NOT NULL,
+  event_type TEXT NOT NULL,
+  alert_id INTEGER,
+  action_id INTEGER,
+  actor_id INTEGER,
+  detail TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS incident_events_incident ON incident_events (incident_id, created_at ASC);
 `;
 
 export const DEFAULT_POLICY = {
@@ -241,6 +276,105 @@ export class Store {
   listAccessEvents(limit = 50) {
     const bounded = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 50)));
     return this.db.prepare('SELECT * FROM access_events ORDER BY created_at DESC, id DESC LIMIT ?').all(bounded);
+  }
+
+  // ---------- incident center ----------
+  upsertIncident({ groupId, incidentKey, severity = 'warning', title, detail = null, alertId = null, actionId = null, actorId = null, targetId = null }) {
+    const ts = nowIso();
+    let incident = this.db.prepare(
+      "SELECT * FROM incidents WHERE group_id = ? AND incident_key = ? AND status IN ('open', 'investigating', 'contained')",
+    ).get(Number(groupId), String(incidentKey));
+    if (incident) {
+      const severityRank = { info: 0, warning: 1, critical: 2 };
+      const nextSeverity = (severityRank[severity] ?? 1) > (severityRank[incident.severity] ?? 1) ? severity : incident.severity;
+      this.db.prepare(
+        'UPDATE incidents SET severity = ?, title = ?, detail = ?, last_seen = ?, updated_at = ?, actor_id = COALESCE(?, actor_id), target_id = COALESCE(?, target_id) WHERE id = ?',
+      ).run(nextSeverity, String(title), detail, ts, ts, actorId === null ? null : Number(actorId), targetId === null ? null : Number(targetId), incident.id);
+    } else {
+      const result = this.db.prepare(
+        'INSERT INTO incidents (group_id, incident_key, severity, title, detail, status, actor_id, target_id, first_seen, last_seen, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(Number(groupId), String(incidentKey), severity, String(title), detail, 'open', actorId === null ? null : Number(actorId), targetId === null ? null : Number(targetId), ts, ts, ts);
+      incident = { id: Number(result.lastInsertRowid) };
+    }
+    const current = this.getIncident(incident.id);
+    this.addIncidentEvent({
+      incidentId: current.id,
+      eventType: 'detection',
+      alertId,
+      actionId,
+      actorId,
+      detail: detail ?? title,
+    });
+    return this.getIncident(current.id);
+  }
+
+  getIncident(id) {
+    return this.db.prepare('SELECT * FROM incidents WHERE id = ?').get(Number(id)) ?? null;
+  }
+
+  listIncidents({ groupId, status, severity, actorId, targetId, limit = 100, offset = 0 } = {}) {
+    const where = [];
+    const args = [];
+    if (groupId !== undefined && groupId !== null && groupId !== '') { where.push('group_id = ?'); args.push(Number(groupId)); }
+    if (status) { where.push('status = ?'); args.push(String(status)); }
+    if (severity) { where.push('severity = ?'); args.push(String(severity)); }
+    if (actorId) { where.push('actor_id = ?'); args.push(Number(actorId)); }
+    if (targetId) { where.push('target_id = ?'); args.push(Number(targetId)); }
+    const clause = where.length ? ' WHERE ' + where.join(' AND ') : '';
+    const boundedLimit = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 100)));
+    const boundedOffset = Math.max(0, Math.min(1000000, Math.trunc(Number(offset) || 0)));
+    const total = this.db.prepare('SELECT COUNT(*) AS n FROM incidents' + clause).get(...args).n;
+    const rows = this.db.prepare('SELECT * FROM incidents' + clause + ' ORDER BY updated_at DESC, id DESC LIMIT ? OFFSET ?').all(...args, boundedLimit, boundedOffset);
+    return { rows, total, limit: boundedLimit, offset: boundedOffset };
+  }
+
+  updateIncident(id, patch = {}) {
+    const allowedStatuses = ['open', 'investigating', 'contained', 'resolved', 'false_positive'];
+    const fields = [];
+    const values = [];
+    if (patch.status !== undefined) {
+      if (!allowedStatuses.includes(patch.status)) throw new Error('Invalid incident status');
+      fields.push('status = ?'); values.push(patch.status);
+      fields.push('resolved_at = ?'); values.push(['resolved', 'false_positive'].includes(patch.status) ? nowIso() : null);
+    }
+    if (patch.assignedTo !== undefined) { fields.push('assigned_to = ?'); values.push(patch.assignedTo === null ? null : Number(patch.assignedTo)); }
+    if (patch.assignedUsername !== undefined) { fields.push('assigned_username = ?'); values.push(patch.assignedUsername); }
+    if (patch.resolution !== undefined) { fields.push('resolution = ?'); values.push(patch.resolution); }
+    if (!fields.length) return this.getIncident(id);
+    fields.push('updated_at = ?'); values.push(nowIso(), Number(id));
+    this.db.prepare('UPDATE incidents SET ' + fields.join(', ') + ' WHERE id = ?').run(...values);
+    return this.getIncident(id);
+  }
+
+  addIncidentEvent({ incidentId, eventType = 'note', alertId = null, actionId = null, actorId = null, detail = null }) {
+    const result = this.db.prepare(
+      'INSERT INTO incident_events (incident_id, event_type, alert_id, action_id, actor_id, detail, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)',
+    ).run(Number(incidentId), String(eventType), alertId === null ? null : Number(alertId), actionId === null ? null : Number(actionId), actorId === null ? null : Number(actorId), detail, nowIso());
+    return Number(result.lastInsertRowid);
+  }
+
+  listIncidentEvents(incidentId, limit = 200) {
+    const bounded = Math.max(1, Math.min(500, Math.trunc(Number(limit) || 200)));
+    return this.db.prepare('SELECT * FROM incident_events WHERE incident_id = ? ORDER BY created_at ASC, id ASC LIMIT ?').all(Number(incidentId), bounded);
+  }
+
+  // ---------- staff activity ----------
+  listStaffActivity(groupId, { since, limit = 100 } = {}) {
+    const bounded = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 100)));
+    return this.db.prepare(
+      `SELECT actor_id, actor_name,
+        COUNT(*) AS total_actions,
+        SUM(CASE WHEN action_type = 'ChangeRank' THEN 1 ELSE 0 END) AS rank_changes,
+        SUM(CASE WHEN action_type IN ('RemoveMember', 'BanMember') THEN 1 ELSE 0 END) AS removals,
+        SUM(CASE WHEN flagged = 1 THEN 1 ELSE 0 END) AS flagged_actions,
+        SUM(CASE WHEN revert_status IN ('reverted', 'restored') THEN 1 ELSE 0 END) AS reverted_actions,
+        MAX(created_at) AS last_action_at
+       FROM actions
+       WHERE group_id = ? AND actor_id IS NOT NULL AND created_at >= ?
+       GROUP BY actor_id, actor_name
+       ORDER BY total_actions DESC, last_action_at DESC
+       LIMIT ?`,
+    ).all(Number(groupId), since ?? '1970-01-01T00:00:00.000Z', bounded);
   }
 
   close() {
