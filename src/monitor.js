@@ -88,15 +88,18 @@ export class Monitor {
           const result = await this.pollGroup(group);
           const previous = this.getConnectionStatus(group.id);
           const warning = result?.credentialWarning === true;
+          const warningMessage = result?.readOnlyFallback
+            ? 'Open Cloud key rejected; using public roles and cookie audit. Protection auto-reverts paused. Private roles may be missing.'
+            : 'Open Cloud authentication rejected for at least one read; cookie fallback active. Check the key and its group permissions.';
           this.setGroupHealth(group.id, {
             status: warning ? 'credential_warning' : 'connected',
             consecutiveFailures: 0,
             lastSuccessAt: new Date().toISOString(),
-            lastError: warning ? 'Open Cloud authentication was rejected for at least one read. Cookie fallback is active; check the key and its group permissions in Settings.' : null,
+            lastError: warning ? warningMessage : null,
             nextRetryAt: 0,
             manualActionRequired: warning,
           });
-          this.store.updateGroupState(group.id, { lastError: warning ? 'Open Cloud authentication rejected for at least one read; cookie fallback active. Check the key and its group permissions.' : null });
+          this.store.updateGroupState(group.id, { lastError: warning ? warningMessage : null });
           if (previous.status === 'disconnected' || previous.status === 'reauth_required') {
             logger.info(`Group ${group.id}: Roblox connection recovered.`);
           }
