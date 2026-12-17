@@ -350,14 +350,6 @@ export class GroupApi {
     }
   }
 
-  get canWriteCloud() {
-    return Boolean(this.apiKey);
-  }
-
-  get canCookie() {
-    return Boolean(this.cookie);
-  }
-
   /** Public, no-auth group info. */
   async getGroupInfo() {
     return request(`${this.base.groups}/v1/groups/${this.groupId}`);
@@ -365,14 +357,14 @@ export class GroupApi {
 
   /** Roles via Open Cloud (falls back to public endpoint). */
   async getRoles() {
-    if (this.apiKey) {
+    if (this.canWriteCloud) {
       const roles = [];
       let pageToken;
       do {
         const url = new URL(`${this.base.apis}/cloud/v2/groups/${this.groupId}/roles`);
         url.searchParams.set('maxPageSize', '50');
         if (pageToken) url.searchParams.set('pageToken', pageToken);
-        const page = await request(url.toString(), { apiKey: this.apiKey });
+        const page = await this.cloudRequest(url.toString());
         for (const role of page?.groupRoles ?? []) {
           roles.push({
             id: asId(role.id),
@@ -400,11 +392,13 @@ export class GroupApi {
   /** Read-only fallback for a rejected Open Cloud key when a cookie is available.
    * This may omit private roles; never use it to authorize role writes. */
   async getReadableRoles() {
-    try { return { roles: await this.getRoles(), usedPublicFallback: false }; }
-    catch (err) {
-      if (!this.apiKey || !this.cookie || ![401, 403].includes(err.status)) throw err;
+    try {
+      const roles = await this.getRoles();
+      return { roles, usedPublicFallback: false, apiKeyRejected: Boolean(this.apiKeyInvalid) };
+    } catch (err) {
+      if ((!this.apiKey && !this.oauthRefreshToken && !this.oauthAccessToken) || !this.cookie || ![401, 403].includes(err.status)) throw err;
       const roles = await new GroupApi({ id: this.groupId }).getRoles();
-      return { roles, usedPublicFallback: true };
+      return { roles, usedPublicFallback: true, apiKeyRejected: Boolean(this.apiKeyInvalid) };
     }
   }
 
@@ -437,13 +431,13 @@ export class GroupApi {
 
   /** Find memberships by user ID. Never guess the opaque membership resource ID. */
   async findMemberships(userIds) {
-    if (!this.apiKey) throw new RobloxError('Open Cloud API key required');
+    if (!this.canWriteCloud) throw new RobloxError('Open Cloud API key or OAuth authorization required', { status: 401 });
     const found = new Map();
     for (const id of new Set(userIds.map(Number))) {
       const url = new URL(`${this.base.apis}/cloud/v2/groups/${this.groupId}/memberships`);
       url.searchParams.set('maxPageSize', '100');
       url.searchParams.set('filter', `user == 'users/${id}'`);
-      const page = await request(url.toString(), { apiKey: this.apiKey });
+      const page = await this.cloudRequest(url.toString());
       const match = (page?.groupMemberships ?? []).find((m) => m.user === `users/${id}`);
       if (match) found.set(id, match);
     }
@@ -451,14 +445,14 @@ export class GroupApi {
   }
 
   async countCloudMemberships(maxPages = 3) {
-    if (!this.apiKey) return null;
+    if (!this.canWriteCloud) return null;
     let pageToken;
     let total = 0;
     for (let i = 0; i < maxPages; i += 1) {
       const url = new URL(`${this.base.apis}/cloud/v2/groups/${this.groupId}/memberships`);
       url.searchParams.set('maxPageSize', '100');
       if (pageToken) url.searchParams.set('pageToken', pageToken);
-      const page = await request(url.toString(), { apiKey: this.apiKey });
+      const page = await this.cloudRequest(url.toString());
       total += page?.groupMemberships?.length ?? 0;
       pageToken = page?.nextPageToken;
       if (!pageToken) break;
@@ -472,15 +466,15 @@ export class GroupApi {
    */
   async setRank(userId, role, { membership = null } = {}) {
     const roleId = Number(role.id ?? role.roleId);
-    if (this.apiKey) {
+    if (this.canWriteCloud) {
       const found = membership ?? await this.findMembership(userId);
       const path = String(found?.path ?? found?.name ?? '');
       if (found?.user !== `users/${Number(userId)}` || !new RegExp(`^groups/${this.groupId}/memberships/[A-Za-z0-9_-]+$`).test(path)) {
         throw new RobloxError('Membership not found or invalid; no rank change made.');
       }
       // Do not retry ambiguous writes or silently fall back to a different credential.
-      const data = await request(`${this.base.apis}/cloud/v2/${path}`, {
-        method: 'PATCH', apiKey: this.apiKey,
+      const data = await this.cloudRequest(`${this.base.apis}/cloud/v2/${path}`, {
+        method: 'PATCH',
         body: { role: `groups/${this.groupId}/roles/${roleId}` }, retries: 0,
       });
       return { via: 'cloud', data };
@@ -501,14 +495,14 @@ export class GroupApi {
 
   /** Change one role without replacing a member's other roles. */
   async changeRole(membership, roleId, operation) {
-    if (!this.apiKey) throw new RobloxError('Role changes require an Open Cloud API key.', { status: 401 });
+    if (!this.canWriteCloud) throw new RobloxError('Role changes require an Open Cloud API key or OAuth authorization.', { status: 401 });
     const path = String(membership?.path ?? membership?.name ?? '');
     if (!new RegExp(`^groups/${this.groupId}/memberships/[A-Za-z0-9_-]+$`).test(path) ||
         !Number.isSafeInteger(Number(roleId)) || Number(roleId) <= 0 || !['add', 'remove'].includes(operation)) {
       throw new RobloxError('Invalid membership, role, or operation; no change made.');
     }
-    return request(`${this.base.apis}/cloud/v2/${path}:${operation === 'add' ? 'assignRole' : 'unassignRole'}`, {
-      method: 'POST', apiKey: this.apiKey,
+    return this.cloudRequest(`${this.base.apis}/cloud/v2/${path}:${operation === 'add' ? 'assignRole' : 'unassignRole'}`, {
+      method: 'POST',
       body: { role: `groups/${this.groupId}/roles/${Number(roleId)}` }, retries: 0,
     });
   }
@@ -535,17 +529,14 @@ export class GroupApi {
     try {
       return await request(url.toString(), { method: 'POST', cookie: this.cookie, apiKey: this.apiKey ?? undefined });
     } catch (err) {
-      if (!this.apiKey) throw err;
+      if (!this.canWriteCloud) throw err;
       // Try Open Cloud flow: list requests then accept by id.
-      const listing = await request(`${this.base.apis}/cloud/v2/groups/${this.groupId}/join-requests?maxPageSize=100`, {
-        apiKey: this.apiKey,
-      });
+      const listing = await this.cloudRequest(`${this.base.apis}/cloud/v2/groups/${this.groupId}/join-requests?maxPageSize=100`);
       for (const jr of listing?.groupJoinRequests ?? []) {
         if (asId(jr.user) === Number(userId)) {
           const id = asId(jr.path);
-          return request(`${this.base.apis}/cloud/v2/groups/${this.groupId}/join-requests/${id}:accept`, {
+          return this.cloudRequest(`${this.base.apis}/cloud/v2/groups/${this.groupId}/join-requests/${id}:accept`, {
             method: 'POST',
-            apiKey: this.apiKey,
           });
         }
       }
@@ -555,14 +546,14 @@ export class GroupApi {
 
   /** Join requests (Open Cloud when possible). */
   async listJoinRequests() {
-    if (this.apiKey) {
+    if (this.canWriteCloud) {
       const out = [];
       let pageToken;
       do {
         const url = new URL(`${this.base.apis}/cloud/v2/groups/${this.groupId}/join-requests`);
         url.searchParams.set('maxPageSize', '100');
         if (pageToken) url.searchParams.set('pageToken', pageToken);
-        const page = await request(url.toString(), { apiKey: this.apiKey });
+        const page = await this.cloudRequest(url.toString());
         for (const jr of page?.groupJoinRequests ?? []) {
           out.push({
             id: asId(jr.path),
@@ -602,17 +593,38 @@ export class GroupApi {
     if (this.apiKey) {
       try {
         const data = await request(build(this.base.apis), { apiKey: this.apiKey });
-        return toAuditPage(data);
+        this.apiKeyInvalid = false;
+        return toAuditPage(data, 'apiKey', false);
       } catch (err) {
+        if (![401, 403].includes(err.status)) throw err;
+        this.apiKeyInvalid = true;
+        this.store?.updateGroupState(this.groupId, {
+          apiKeyStatus: 'invalid',
+          authStatus: this.cookie ? 'degraded' : 'manual_required',
+          authDetail: 'The Open Cloud API key was rejected by Roblox. A cookie fallback may still provide audit reads.',
+          lastAuthCheckedAt: new Date().toISOString(),
+        });
         if (!this.cookie) throw err;
       }
     }
     if (this.cookie) {
-      const data = await request(
-        build(this.base.groups).replace('/legacy-groups/v1/groups', '/v1/groups'),
-        { cookie: this.cookie },
-      );
-      return toAuditPage(data);
+      try {
+        const data = await request(
+          build(this.base.groups).replace('/legacy-groups/v1/groups', '/v1/groups'),
+          { cookie: this.cookie },
+        );
+        return toAuditPage(data, 'cookie', Boolean(this.apiKeyInvalid));
+      } catch (err) {
+        if (err.status === 401 || err.status === 403) {
+          this.store?.updateGroupState(this.groupId, {
+            cookieStatus: 'invalid',
+            authStatus: 'manual_required',
+            authDetail: 'Roblox rejected the saved .ROBLOSECURITY cookie. Replace it manually; the cookie cannot be refreshed by the bot.',
+            lastAuthCheckedAt: new Date().toISOString(),
+          });
+        }
+        throw err;
+      }
     }
     throw new RobloxError(
       'The audit log needs credentials. Add an Open Cloud API key with "group:read" (audit log) or a .ROBLOSECURITY cookie.',
@@ -626,13 +638,15 @@ export class GroupApi {
  * requested explicitly — an unfiltered page silently omits them. The monitor
  * uses this to keep join-wave detection honest.
  */
-export const JOIN_AUDIT_TYPES = ['JoinGroup', 'AcceptJoinRequest'];
+export const JOIN_AUDIT_TYPES = ['JoinGroup', 'LeaveGroup', 'AcceptJoinRequest'];
 
-function toAuditPage(data) {
+function toAuditPage(data, authMethod = 'unknown', apiKeyRejected = false) {
   return {
     entries: (data?.data ?? []).map(normalizeAuditEntry),
     next: data?.nextPageCursor || null,
     previous: data?.previousPageCursor || null,
+    authMethod,
+    apiKeyRejected,
   };
 }
 
