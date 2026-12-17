@@ -27,7 +27,7 @@ import { RoleOperations } from '../roleOperations.js';
 
 const RANK_ACTIONS = ['ChangeRank', 'RemoveMember', 'BanMember', 'AcceptJoinRequest', 'DeclineJoinRequest', 'JoinGroup', 'LeaveGroup', 'BanMember', 'UnbanMember'];
 
-export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, config }) {
+export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, memberSyncScheduler = null, config }) {
   const r = new Router();
   const reverter = new RevertEngine({ store, logger });
   const incident = new IncidentRecovery(store);
@@ -1259,6 +1259,20 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
         lastPolledAt,
         ageSeconds,
         lastError: group.lastError,
+        authStatus: group.authStatus,
+        authDetail: group.authDetail,
+        apiKeyStatus: group.apiKeyStatus,
+        cookieStatus: group.cookieStatus,
+        oauthStatus: group.oauthStatus,
+        connectionStatus: group.connectionStatus,
+        connectionDetail: group.connectionDetail,
+        lastSuccessfulAuditAt: group.lastSuccessfulAuditAt,
+        lastSyncStatus: group.lastSyncStatus,
+        lastSyncDetail: group.lastSyncDetail,
+        lastFullSyncAt: group.lastFullSyncAt,
+        nextPollAt: group.nextPollAt,
+        pollFailureCount: group.pollFailureCount,
+        hasOAuth: Boolean(group.oauthRefreshToken),
         hasApiKey: Boolean(group.apiKey),
         hasCookie: Boolean(group.cookie),
       };
@@ -1278,6 +1292,7 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
         algorithm: 'AES-256-GCM',
       },
       backupScheduler: backupScheduler?.status?.() ?? null,
+      memberSyncScheduler: memberSyncScheduler?.status?.() ?? null,
       groups,
     });
   });
