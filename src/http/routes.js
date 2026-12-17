@@ -741,6 +741,7 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
     if (body.cookie !== undefined && body.cookie !== '••••••••') patch.cookie = body.cookie || null;
     if (body.policy) patch.policy = sanitizePolicy(body.policy);
     const updated = store.upsertGroup({ id: group.id, ...patch });
+    if (body.apiKey !== undefined || body.cookie !== undefined) monitor.resetGroupConnection(group.id);
     sendJson(ctx.res, 200, { ...updated, apiKey: updated.apiKey ? '••••••••' : null, cookie: updated.cookie ? '••••••••' : null });
   });
 
