@@ -130,7 +130,7 @@ export function startServer({ port = config.port, host = config.host, dbFile } =
       const addr = server.address();
       logger.info(`Revert Bot dashboard listening on http://${host}:${addr.port}`);
       if (config.demo) logger.info('Running with DEMO=1 (no live Roblox credentials required).');
-      resolve({ server, store, monitor, joinGate, backupScheduler, port: addr.port });
+      resolve({ server, store, monitor, joinGate, backupScheduler, updateChecker, port: addr.port });
     });
   });
 }
