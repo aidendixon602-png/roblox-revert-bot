@@ -446,6 +446,20 @@ async function renderOverview() {
   if (emptyAdd) emptyAdd.addEventListener('click', openAddGroup);
   updateMonitorStatus(data, status);
   updateAlertBadge(data.recentAlerts.filter((a) => !a.acknowledged).length);
+  const checkUpdates = $('#check-updates');
+  if (checkUpdates) checkUpdates.addEventListener('click', async () => {
+    checkUpdates.disabled = true;
+    checkUpdates.textContent = 'Checking…';
+    try {
+      const result = await api('/api/updates/check', { method: 'POST', body: {} });
+      toast(result.updateAvailable ? 'A stable update is available: ' + result.latestVersion : result.error ? 'Update check unavailable' : 'You are up to date', result.error ? 'error' : 'success');
+      await renderOverview();
+    } catch (err) {
+      toast(err.message, 'error');
+      checkUpdates.disabled = false;
+      checkUpdates.textContent = 'Check now';
+    }
+  });
 }
 
 function statCard(label, value, sub, kind = '') {
