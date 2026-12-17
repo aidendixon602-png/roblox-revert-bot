@@ -880,7 +880,7 @@ async function renderMembers() {
     host.innerHTML = `
       <div class="table-wrap">
         <table>
-          <thead><tr><th>Member</th><th>User ID</th><th>Rank</th><th>Last synced</th><th style="width:150px"></th></tr></thead>
+          <thead><tr><th>Member</th><th>User ID</th><th>Rank</th><th>Last synced</th><th style="width:230px"></th></tr></thead>
           <tbody>
             ${members
               .map(
@@ -890,6 +890,7 @@ async function renderMembers() {
                   <td>${esc(m.roleName ?? '—')} <span class="tag-rank">${m.rank ?? ''}</span></td>
                   <td class="small muted">${timeAgo(m.lastSyncedAt)}</td>
                   <td>
+                    <button class="btn btn-sm" data-profile-user="${m.userId}" data-name="${esc(m.username ?? m.displayName ?? m.userId)}">Profile</button>
                     <button class="btn btn-sm" data-rank-user="${m.userId}" data-name="${esc(m.username ?? '')}">Rank</button>
                     <button class="btn btn-sm btn-danger" data-kick-user="${m.userId}" data-name="${esc(m.username ?? '')}">Kick</button>
                   </td>
@@ -902,7 +903,10 @@ async function renderMembers() {
       <p class="muted small" style="margin-top:10px">${total} cached member(s)${total > members.length ? ` · showing first ${members.length}` : ''}</p>
     `;
 
-    $$('[data-rank-user]', host).forEach((btn) =>
+    $('[data-profile-user]', host).forEach((btn) =>
+      btn.addEventListener('click', () => openMemberProfile(Number(btn.dataset.profileUser), btn.dataset.name)),
+    );
+        $('[data-rank-user]', host).forEach((btn) =>
       btn.addEventListener('click', () => openRankDialog([{ userId: Number(btn.dataset.rankUser) }], btn.dataset.name)),
     );
     $$('[data-kick-user]', host).forEach((btn) =>
@@ -933,6 +937,47 @@ async function renderMembers() {
   });
 
   await load();
+}
+
+async function openMemberProfile(userId, name) {
+  try {
+    const data = await api(\`/api/groups/${state.groupId}/members/${userId}/roles\`);
+    const roleRows = data.rolesListReturned
+      ? data.roles
+      : (data.highestRole ? [data.highestRole] : []);
+    openModal({
+      title: 'Member profile',
+      bodyHtml: \`
+        <div class="row-between" style="gap:12px;flex-wrap:wrap">
+          <h3>${esc(name ?? 'Roblox member')}</h3>
+          <span class="chip">${data.rolesListReturned ? 'Roles returned by Open Cloud' : 'Role list unavailable'}</span>
+        </div>
+        <div class="card" style="margin-top:12px">
+          <div class="muted small">Roblox user ID</div>
+          <strong class="mono">${esc(data.userId)}</strong>
+          <div class="muted small" style="margin-top:10px">Highest role</div>
+          <strong>${esc(data.highestRole?.name ?? (data.highestRole ? 'Role ' + data.highestRole.id : 'Unavailable'))}</strong>
+        </div>
+        <div style="margin-top:16px">
+          <h4>Group roles</h4>
+          <div class="stack" style="margin-top:8px;gap:8px">
+            ${roleRows.length ? roleRows.map((role) => \`
+              <div class="row-between" style="padding:8px 0;border-bottom:1px solid var(--line)">
+                <div><strong>${esc(role.name ?? 'Role ' + role.id)}</strong><div class="muted small">Role ID ${esc(role.id)}</div></div>
+                <span class="tag-rank">${role.rank === null ? 'Rank unavailable' : 'Rank ' + esc(role.rank)}</span>
+              </div>\`).join('') : '<div class="empty">Roblox did not return a role list for this member.</div>'}
+          </div>
+        </div>
+        ${!data.rolesListReturned ? '<div class="warn-box" style="margin-top:12px">Open Cloud did not include the full roles array. This view cannot confirm that the member has no additional roles.</div>' : ''}
+      \`,
+      footerHtml: '<button class="btn" data-close-modal>Close</button>',
+      onMount: () => {
+        $('[data-close-modal]', $('#modal-root')).forEach((el) => el.addEventListener('click', closeModal));
+      },
+    });
+  } catch (err) {
+    toast(err.message, 'error');
+  }
 }
 
 async function kickUser(userId, name) {
