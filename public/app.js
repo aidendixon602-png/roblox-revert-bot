@@ -148,6 +148,7 @@ function applyNavigationAccess() {
   const isAdministrator = isOwner || role === 'administrator';
   const hidden = {
     access: !isOwner,
+    diagnostics: !isAdministrator,
     settings: !isAdministrator,
     ranking: !isAdministrator,
     protection: !isAdministrator,
@@ -285,6 +286,7 @@ const ROUTES = {
   joingate: { title: 'Join gate', sub: 'Preventive screening for new members', render: renderJoinGate },
   settings: { title: 'Settings', sub: 'Credentials, API token and maintenance', render: renderSettings },
   access: { title: 'Access control', sub: 'Manage dashboard accounts and review administrative access', render: renderAccessControl },
+  diagnostics: { title: 'Diagnostics', sub: 'Monitor health, group connections, and database integrity', render: renderDiagnostics },
 };
 
 function route() {
@@ -1964,6 +1966,78 @@ async function openIncidentDetail(id) {
       },
     });
   } catch (err) { toast(err.message, 'error'); }
+}
+
+// ---------------------------------------------------------------------------
+// Diagnostics
+// ---------------------------------------------------------------------------
+async function renderDiagnostics() {
+  const view = $('#view');
+  view.innerHTML = '<div class="loading"><span class="spinner"></span> Running diagnostics…</div>';
+  const data = await api('/api/diagnostics');
+  const formatBytes = (value) => {
+    if (value === null || value === undefined) return 'Unavailable';
+    if (value < 1024) return value + ' B';
+    if (value < 1024 * 1024) return (value / 1024).toFixed(1) + ' KB';
+    return (value / (1024 * 1024)).toFixed(1) + ' MB';
+  };
+  const statusLabel = (value) => ({
+    healthy: 'Healthy', error: 'Error', stale: 'Stale', waiting: 'Waiting', disabled: 'Disabled',
+  }[value] ?? value);
+  const chipClass = (value) => ({
+    healthy: 'good', error: 'bad', stale: 'warning', waiting: 'warning',
+    ok: 'good', warning: 'warning',
+  }[value] ?? '');
+  view.innerHTML = `
+    <div class="grid grid-4">
+      ${statCard('Monitor', data.monitor.running ? 'Running' : 'Stopped', data.monitor.lastRun ? 'Last cycle ' + timeAgo(data.monitor.lastRun) : 'No completed cycle', data.monitor.running ? '' : 'bad')}
+      ${statCard('Database', data.database.integrity.toUpperCase(), formatBytes(data.database.fileSizeBytes), chipClass(data.database.integrity) === 'bad' ? 'bad' : '')}
+      ${statCard('Groups', data.database.groupCount, 'configured groups')}
+      ${statCard('Open approvals', data.database.pendingApprovalCount, 'awaiting review')}
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="row-between"><h3>Group connections</h3><span class="muted small">Checked ${esc(fmtDateTime(data.generatedAt))}</span></div>
+      <div class="table-wrap" style="margin-top:12px">
+        <table><thead><tr><th>Group</th><th>Status</th><th>Protection</th><th>Last poll</th><th>Credentials</th><th>Details</th></tr></thead>
+        <tbody>
+          ${data.groups.length ? data.groups.map((group) => `
+            <tr>
+              <td><strong>${esc(group.name ?? 'Group ' + group.id)}</strong><div class="muted small">ID ${esc(group.id)}</div></td>
+              <td><span class="chip ${chipClass(group.status)}">${statusLabel(group.status)}</span></td>
+              <td>${esc(group.protectionMode)}</td>
+              <td class="small">${group.lastPolledAt ? esc(timeAgo(group.lastPolledAt)) : 'Never'}</td>
+              <td class="small">${group.hasApiKey ? 'Open Cloud' : ''}${group.hasApiKey && group.hasCookie ? ' + ' : ''}${group.hasCookie ? 'Cookie' : ''}${!group.hasApiKey && !group.hasCookie ? 'None' : ''}</td>
+              <td class="small muted">${esc(group.lastError ?? (group.ageSeconds === null ? 'Awaiting first poll' : 'No recent error'))}</td>
+            </tr>`).join('') : '<tr><td colspan="6"><div class="empty">No groups configured yet.</div></td></tr>'}
+        </tbody></table>
+      </div>
+    </div>
+
+    <div class="grid grid-2" style="margin-top:16px">
+      <div class="card">
+        <h3>Database health</h3>
+        <p style="margin-top:8px"><span class="chip ${chipClass(data.database.integrity)}">${esc(data.database.integrity)}</span></p>
+        <div class="small muted" style="margin-top:8px">Quick check result: ${esc((data.database.integrityDetails ?? []).map((row) => Object.values(row).join(' ')).join('; '))}</div>
+        <div class="small muted" style="margin-top:8px">${esc(data.database.actionCount)} audit actions · ${esc(data.database.incidentCount)} incidents · ${esc(data.database.snapshotCount)} snapshots</div>
+      </div>
+      <div class="card">
+        <h3>Credential protection</h3>
+        <p style="margin-top:8px"><span class="chip ${data.credentialEncryption.configured ? 'good' : 'warning'}">${data.credentialEncryption.configured ? 'Encryption enabled' : 'Encryption key not configured'}</span></p>
+        <p class="small muted" style="margin-top:8px">${esc(data.credentialEncryption.algorithm)} for saved Roblox credentials. Keep the encryption key outside the repository and with secure backups.</p>
+      </div>
+    </div>
+
+    <div class="card" style="margin-top:16px">
+      <div class="row-between"><h3>Monitor counters</h3><button class="btn btn-sm" id="diagnostics-refresh">Refresh</button></div>
+      <div class="grid grid-3" style="margin-top:12px">
+        ${statCard('Polling interval', data.monitor.intervalSeconds + 's', 'configured interval')}
+        ${statCard('Actions seen', data.monitor.actionsSinceStart, 'since process start')}
+        ${statCard('Alerts raised', data.monitor.alertsSinceStart, 'since process start')}
+      </div>
+    </div>
+  `;
+  $('#diagnostics-refresh').addEventListener('click', () => renderDiagnostics());
 }
 
 // ---------------------------------------------------------------------------
