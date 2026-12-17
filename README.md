@@ -245,6 +245,8 @@ All settings are environment variables (or `.env`):
 | `DATA_DIR` | `./data` | Where the SQLite database lives |
 | `DEMO` | – | `1` disables outbound webhooks |
 | `POLL_INTERVAL_SECONDS` | `20` | Audit-log poll interval |
+| `BACKUP_INTERVAL_HOURS` | `24` | Scheduled SQLite backup interval; `0` disables scheduled backups | 
+| `BACKUP_RETENTION` | `10` | Number of recent backups to retain (1–100) |
 | `LOG_LEVEL` | `info` | `debug`, `info`, `warn`, `error` |
 | `LOG_JSON` | – | `1` for structured logs |
 | `COOKIE_SECURE` | – | `1` when serving over HTTPS |
