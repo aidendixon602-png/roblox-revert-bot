@@ -292,3 +292,19 @@ test('bulk kicks require a second administrator approval', async () => {
   assert.equal(result.approval.status, 'completed');
   assert.deepEqual(mock.state.kickCalls.map((entry) => entry.userId).sort(), [1, 2]);
 });
+
+
+test('an approval request can only be claimed once', () => {
+  const approval = ctx.store.createApproval({
+    groupId: 555,
+    operation: 'add',
+    payload: { operation: 'add', roleId: 3, users: [1, 2] },
+    requesterId: 1001,
+    requesterUsername: 'requester',
+    expiresAt: new Date(Date.now() + 60_000).toISOString(),
+  });
+  assert.equal(ctx.store.claimApproval(approval.id, { approverId: 1002, approverUsername: 'approver-one' }), true);
+  assert.equal(ctx.store.claimApproval(approval.id, { approverId: 1003, approverUsername: 'approver-two' }), false);
+  assert.equal(ctx.store.getApproval(approval.id).status, 'processing');
+  assert.equal(ctx.store.getApproval(approval.id).approver_username, 'approver-one');
+});
