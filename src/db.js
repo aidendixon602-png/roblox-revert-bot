@@ -197,6 +197,27 @@ CREATE TABLE IF NOT EXISTS incident_events (
   created_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS incident_events_incident ON incident_events (incident_id, created_at ASC);
+
+CREATE TABLE IF NOT EXISTS approvals (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id INTEGER NOT NULL,
+  operation TEXT NOT NULL,
+  payload TEXT NOT NULL,
+  preview TEXT,
+  requester_id INTEGER NOT NULL,
+  requester_username TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'pending',
+  approver_id INTEGER,
+  approver_username TEXT,
+  decision_note TEXT,
+  result TEXT,
+  created_at TEXT NOT NULL,
+  expires_at TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  decided_at TEXT
+);
+CREATE INDEX IF NOT EXISTS approvals_status ON approvals (status, expires_at, created_at DESC);
+CREATE INDEX IF NOT EXISTS approvals_group ON approvals (group_id, created_at DESC);
 `;
 
 export const DEFAULT_POLICY = {
@@ -375,6 +396,51 @@ export class Store {
        ORDER BY total_actions DESC, last_action_at DESC
        LIMIT ?`,
     ).all(Number(groupId), since ?? '1970-01-01T00:00:00.000Z', bounded);
+  }
+
+  // ---------- two-person approval queue ----------
+  createApproval({ groupId, operation, payload, preview = null, requesterId, requesterUsername, expiresAt }) {
+    const ts = nowIso();
+    const result = this.db.prepare(
+      'INSERT INTO approvals (group_id, operation, payload, preview, requester_id, requester_username, status, created_at, expires_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
+    ).run(Number(groupId), String(operation), JSON.stringify(payload), preview === null ? null : JSON.stringify(preview), Number(requesterId), String(requesterUsername), 'pending', ts, expiresAt, ts);
+    return this.getApproval(Number(result.lastInsertRowid));
+  }
+
+  getApproval(id) {
+    const row = this.db.prepare('SELECT * FROM approvals WHERE id = ?').get(Number(id));
+    if (!row) return null;
+    return { ...row, payload: safeJsonParse(row.payload, null), preview: safeJsonParse(row.preview, null), result: safeJsonParse(row.result, null) };
+  }
+
+  listApprovals({ groupId, status, limit = 100 } = {}) {
+    if (status === 'pending') {
+      this.db.prepare("UPDATE approvals SET status = 'expired', updated_at = ?, decided_at = ? WHERE status = 'pending' AND expires_at <= ?").run(nowIso(), nowIso(), nowIso());
+    }
+    const where = [];
+    const args = [];
+    if (groupId !== undefined && groupId !== null && groupId !== '') { where.push('group_id = ?'); args.push(Number(groupId)); }
+    if (status) { where.push('status = ?'); args.push(String(status)); }
+    const clause = where.length ? ' WHERE ' + where.join(' AND ') : '';
+    const bounded = Math.max(1, Math.min(200, Math.trunc(Number(limit) || 100)));
+    return this.db.prepare('SELECT id FROM approvals' + clause + ' ORDER BY created_at DESC, id DESC LIMIT ?').all(...args, bounded)
+      .map((row) => this.getApproval(row.id));
+  }
+
+  updateApproval(id, patch = {}) {
+    const fields = [];
+    const values = [];
+    if (patch.status !== undefined) { fields.push('status = ?'); values.push(String(patch.status)); }
+    if (patch.approverId !== undefined) { fields.push('approver_id = ?'); values.push(patch.approverId === null ? null : Number(patch.approverId)); }
+    if (patch.approverUsername !== undefined) { fields.push('approver_username = ?'); values.push(patch.approverUsername); }
+    if (patch.decisionNote !== undefined) { fields.push('decision_note = ?'); values.push(patch.decisionNote); }
+    if (patch.result !== undefined) { fields.push('result = ?'); values.push(JSON.stringify(patch.result)); }
+    if (patch.preview !== undefined) { fields.push('preview = ?'); values.push(JSON.stringify(patch.preview)); }
+    if (patch.decidedAt !== undefined) { fields.push('decided_at = ?'); values.push(patch.decidedAt); }
+    if (!fields.length) return this.getApproval(id);
+    fields.push('updated_at = ?'); values.push(nowIso(), Number(id));
+    this.db.prepare('UPDATE approvals SET ' + fields.join(', ') + ' WHERE id = ?').run(...values);
+    return this.getApproval(id);
   }
 
   close() {
