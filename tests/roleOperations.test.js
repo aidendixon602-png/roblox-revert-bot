@@ -218,6 +218,10 @@ test('bulk role changes require a different administrator approval', async () =>
 
 
 test('bulk kicks require a second administrator approval', async () => {
+  if (!ctx.store.getAccountForLogin('second.admin')) {
+    const created = await request('/api/admin/users', { body: { username: 'second.admin', password: 'secondary-password-123', role: 'administrator' } });
+    assert.equal(created.status, 201);
+  }
   const requestRes = await request('/api/groups/555/approvals', {
     body: { operation: 'kick', users: [1, 2] },
   });
