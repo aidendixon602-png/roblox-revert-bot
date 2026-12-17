@@ -1,4 +1,5 @@
 // REST API for the dashboard + bot integrations.
+import { createHash } from 'node:crypto';
 import { Router, HttpError, readJsonBody, sendJson, sendText } from './router.js';
 import {
   login,
@@ -1306,7 +1307,7 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     }
     if (!apiTokenMatches(store, token)) throw new HttpError(401, 'Invalid API token');
     ctx.apiToken = null; // Legacy unrestricted token; retained for existing integrations.
-    ctx.roleOwner = 'legacy-bot';
+    ctx.roleOwner = 'legacy-bot:' + createHash('sha256').update(String(token)).digest('hex');
     return next();
   };
 
