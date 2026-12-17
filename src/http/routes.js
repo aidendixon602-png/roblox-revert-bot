@@ -729,38 +729,6 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
     });
   });
 
-  r.post('/api/groups/:id/connection-test', authenticated, csrfGuard, async (ctx) => {
-    const group = freshGroup(ctx.params.id);
-    if (!group.apiKey && !group.cookie) {
-      sendJson(ctx.res, 200, { ok: false, status: 'missing_credentials', manualActionRequired: true, message: 'Add an Open Cloud API key or Roblox cookie.' });
-      return;
-    }
-    try {
-      const api = new GroupApi(group);
-      const { roles, usedPublicFallback } = await api.getReadableRoles();
-      if (!roles.length) throw new Error('Roblox returned no group roles.');
-      const audit = await new GroupApi(usedPublicFallback ? { ...group, apiKey: null } : group).fetchAuditLog({ limit: 1, sortOrder: 'Desc' });
-      sendJson(ctx.res, 200, {
-        ok: true,
-        status: usedPublicFallback ? 'credential_warning' : 'connected',
-        manualActionRequired: usedPublicFallback,
-        roleCount: roles.length,
-        auditReadable: true,
-        auditSampleCount: audit.entries.length,
-        message: usedPublicFallback
-          ? 'Cookie fallback works, but the Open Cloud API key was rejected. Replace the API key to restore full protection.'
-          : 'Roblox credentials and audit-log access are working.',
-      });
-    } catch (err) {
-      sendJson(ctx.res, 200, {
-        ok: false,
-        status: [401, 403].includes(err.status) ? 'reauth_required' : 'disconnected',
-        manualActionRequired: [401, 403].includes(err.status),
-        message: String(err.message ?? 'Connection test failed').slice(0, 500),
-      });
-    }
-  });
-
   r.patch('/api/groups/:id', authenticated, csrfGuard, async (ctx) => {
     const group = freshGroup(ctx.params.id);
     const body = await readJsonBody(ctx.req);
@@ -794,11 +762,17 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
       }
     };
     await check('Group info (public)', async () => (await api.getGroupInfo())?.name ?? 'ok');
+    let usedPublicFallback = false;
     await check('Roles', async () => {
       const result = await api.getReadableRoles();
+      usedPublicFallback = result.usedPublicFallback;
+      if (!result.roles.length) throw new Error('Roblox returned no roles');
       return `${result.roles.length} roles${result.usedPublicFallback ? ' (public fallback; private roles may be missing)' : ''}`;
     });
-    await check('Audit log', async () => `${(await api.fetchAuditLog({ limit: 10 })).entries.length} entries`);
+    await check('Audit log', async () => {
+      const auditApi = usedPublicFallback ? new GroupApi({ ...group, apiKey: null }) : api;
+      return `${(await auditApi.fetchAuditLog({ limit: 10 })).entries.length} entries`;
+    });
     await check('Member list', async () => `${(await api.listMembersPage()).members.length} sampled`);
     if (group.apiKey) await check('Open Cloud key', async () => ((await api.countCloudMemberships(1)) ? 'reachable' : 'reachable'));
     else results.push({ label: 'Open Cloud key', ok: null, detail: 'Not configured; additive role recovery requires a key' });
