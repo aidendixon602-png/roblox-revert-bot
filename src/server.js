@@ -8,6 +8,7 @@ import { Store } from './db.js';
 import { Monitor } from './monitor.js';
 import { JoinGateHost } from './joinGateHost.js';
 import { BackupScheduler } from './backupScheduler.js';
+import { MemberSyncScheduler } from './memberSyncScheduler.js';
 import { buildRoutes } from './http/routes.js';
 import { Router, HttpError, sendJson, sendText } from './http/router.js';
 import { ensureAdminCredentials } from './http/auth.js';
@@ -39,7 +40,8 @@ export function createApp({ dbFile = config.dbFile } = {}) {
     },
   });
   const backupScheduler = new BackupScheduler({ store, intervalHours: config.backupIntervalHours, retention: config.backupRetention, logger });
-  const api = buildRoutes({ store, monitor, joinGate, backupScheduler, config });
+  const memberSyncScheduler = new MemberSyncScheduler({ store });
+  const api = buildRoutes({ store, monitor, joinGate, backupScheduler, memberSyncScheduler, config });
   const app = new Router();
 
   app.use(async (ctx, next) => {
@@ -69,7 +71,7 @@ export function createApp({ dbFile = config.dbFile } = {}) {
     return serveFile(ctx, 'index.html');
   });
 
-  return { store, monitor, joinGate, backupScheduler, app, config };
+  return { store, monitor, joinGate, backupScheduler, memberSyncScheduler, app, config };
 }
 
 async function serveFile(ctx, rel) {
@@ -89,7 +91,7 @@ async function serveFile(ctx, rel) {
 }
 
 export function startServer({ port = config.port, host = config.host, dbFile } = {}) {
-  const { store, monitor, joinGate, backupScheduler, app } = createApp({ dbFile });
+  const { store, monitor, joinGate, backupScheduler, memberSyncScheduler, app } = createApp({ dbFile });
 
   const server = http.createServer(async (req, res) => {
     const started = Date.now();
@@ -121,13 +123,14 @@ export function startServer({ port = config.port, host = config.host, dbFile } =
   monitor.start(Number.isFinite(savedPollInterval) && savedPollInterval >= 10 ? savedPollInterval : config.pollIntervalSeconds);
   joinGate.start();
   backupScheduler.start();
+  memberSyncScheduler.start();
 
   return new Promise((resolve) => {
     server.listen(port, host, () => {
       const addr = server.address();
       logger.info(`Revert Bot dashboard listening on http://${host}:${addr.port}`);
       if (config.demo) logger.info('Running with DEMO=1 (no live Roblox credentials required).');
-      resolve({ server, store, monitor, joinGate, backupScheduler, port: addr.port });
+      resolve({ server, store, monitor, joinGate, backupScheduler, memberSyncScheduler, port: addr.port });
     });
   });
 }
@@ -135,12 +138,13 @@ export function startServer({ port = config.port, host = config.host, dbFile } =
 // Only auto-start when executed directly (tests import startServer instead).
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url);
 if (isMain) {
-  startServer().then(({ store, monitor, joinGate, backupScheduler }) => {
+  startServer().then(({ store, monitor, joinGate, backupScheduler, memberSyncScheduler }) => {
     const shutdown = async (signal) => {
       logger.info(`${signal} received, shutting down`);
       monitor.stop();
       joinGate.stop();
       backupScheduler.stop();
+      memberSyncScheduler.stop();
       store.close();
       process.exit(0);
     };
