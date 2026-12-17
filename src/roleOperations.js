@@ -7,7 +7,7 @@ import { randomToken } from './util.js';
 const TTL = 5 * 60_000;
 const MAX_PLANS = 100;
 const MAX_USERS = 25;
-const credentialFingerprint = (key) => createHash('sha256').update(String(key ?? '')).digest('hex');
+const credentialFingerprint = (group) => createHash('sha256').update(JSON.stringify({ apiKey: group.apiKey ?? null, oauthRefreshToken: group.oauthRefreshToken ?? null, oauthAccessToken: group.oauthAccessToken ?? null })).digest('hex');
 
 function parseUser(raw) {
   if (typeof raw === 'object' && raw !== null) raw = raw.userId ?? raw.username;
@@ -26,13 +26,13 @@ export class RoleOperations {
   async preview(group, owner, body) {
     if (!body || typeof body !== 'object' || Array.isArray(body)) throw new HttpError(400, 'A JSON object is required');
     const { operation, users, roleId } = body;
-    if (!group.apiKey) throw new HttpError(400, 'An Open Cloud API key is required');
+    if (!group.apiKey && !group.oauthRefreshToken && !group.oauthAccessToken) throw new HttpError(400, 'An Open Cloud API key or OAuth authorization is required');
     if (!['add', 'remove'].includes(operation)) throw new HttpError(400, 'operation must be add or remove');
     if (!Array.isArray(users) || !users.length || users.length > MAX_USERS) throw new HttpError(400, `Provide 1–${MAX_USERS} users`);
     if (!Number.isSafeInteger(Number(roleId)) || Number(roleId) <= 0) throw new HttpError(400, 'A numeric roleId is required');
     this.prune();
     if (this.plans.size >= MAX_PLANS) throw new HttpError(429, 'Too many pending previews; try again later');
-    const api = new GroupApi(group);
+    const api = new GroupApi(group, { store: this.store });
     const roles = await api.getRoles();
     const role = roles.find((r) => r.id === Number(roleId));
     if (!role || role.rank <= 1 || role.rank >= 255) throw new HttpError(400, 'Role not found or not assignable');
@@ -57,7 +57,7 @@ export class RoleOperations {
     if (!ready.length) return { previewId: null, operation, role: { id: role.id, name: role.name, rank: role.rank }, entries: rows, expiresAt: null };
     const previewId = randomToken(24);
     const expires = Date.now() + TTL;
-    this.plans.set(previewId, { owner, groupId: group.id, keyHash: credentialFingerprint(group.apiKey), operation, role: { id: role.id, name: role.name, rank: role.rank }, entries: ready, expires });
+    this.plans.set(previewId, { owner, groupId: group.id, keyHash: credentialFingerprint(group), operation, role: { id: role.id, name: role.name, rank: role.rank }, entries: ready, expires });
     return { previewId, operation, role: { id: role.id, name: role.name, rank: role.rank }, entries: rows, expiresAt: new Date(expires).toISOString() };
   }
 
@@ -70,7 +70,7 @@ export class RoleOperations {
       throw new HttpError(403, 'Bulk role changes require a second administrator approval. Submit the operation to the approval queue.');
     }
     this.plans.delete(body.previewId); // consume before any asynchronous work
-    if (!group.apiKey || credentialFingerprint(group.apiKey) !== plan.keyHash) throw new HttpError(409, 'Credentials changed; create a new preview');
+    if ((!group.apiKey && !group.oauthRefreshToken && !group.oauthAccessToken) || credentialFingerprint(group) !== plan.keyHash) throw new HttpError(409, 'Credentials changed; create a new preview');
     const api = new GroupApi(group);
     const roles = await api.getRoles();
     if (!roles.some((r) => r.id === plan.role.id && r.name === plan.role.name && r.rank === plan.role.rank && r.rank > 1 && r.rank < 255)) {
@@ -81,7 +81,7 @@ export class RoleOperations {
       let status, message;
       try {
         const current = this.store.getGroup(group.id);
-        if (!current || current.apiKey !== group.apiKey) throw new Error('Group or credentials changed');
+        if (!current || credentialFingerprint(current) !== credentialFingerprint(group)) throw new Error('Group or credentials changed');
         if (current.policy.watchTargetIds.map(Number).includes(entry.userId)) throw new Error('User is on the watch list');
         const membership = await api.findMembership(entry.userId);
         if (!membership) throw new Error('Membership not found');
