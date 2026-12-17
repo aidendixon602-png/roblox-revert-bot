@@ -219,6 +219,39 @@ CREATE TABLE IF NOT EXISTS approvals (
 );
 CREATE INDEX IF NOT EXISTS approvals_status ON approvals (status, expires_at, created_at DESC);
 CREATE INDEX IF NOT EXISTS approvals_group ON approvals (group_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS group_snapshots (
+  id INTEGER PRIMARY KEY AUTOINCREMENT,
+  group_id INTEGER NOT NULL,
+  source TEXT NOT NULL DEFAULT 'member-sync',
+  complete INTEGER NOT NULL DEFAULT 0,
+  role_coverage TEXT NOT NULL DEFAULT 'highest-visible-role',
+  member_count INTEGER NOT NULL DEFAULT 0,
+  role_count INTEGER NOT NULL DEFAULT 0,
+  note TEXT,
+  created_at TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS group_snapshots_group_created ON group_snapshots (group_id, created_at DESC);
+
+CREATE TABLE IF NOT EXISTS group_snapshot_roles (
+  snapshot_id INTEGER NOT NULL,
+  role_id INTEGER NOT NULL,
+  name TEXT NOT NULL,
+  rank INTEGER NOT NULL,
+  PRIMARY KEY (snapshot_id, role_id)
+);
+
+CREATE TABLE IF NOT EXISTS group_snapshot_members (
+  snapshot_id INTEGER NOT NULL,
+  user_id INTEGER NOT NULL,
+  username TEXT,
+  display_name TEXT,
+  role_id INTEGER,
+  role_name TEXT,
+  rank INTEGER,
+  PRIMARY KEY (snapshot_id, user_id)
+);
+CREATE INDEX IF NOT EXISTS snapshot_members_user ON group_snapshot_members (user_id, snapshot_id);
 `;
 
 export const DEFAULT_POLICY = {
@@ -379,6 +412,103 @@ export class Store {
   listIncidentEvents(incidentId, limit = 200) {
     const bounded = Math.max(1, Math.min(500, Math.trunc(Number(limit) || 200)));
     return this.db.prepare('SELECT * FROM incident_events WHERE incident_id = ? ORDER BY created_at ASC, id ASC LIMIT ?').all(Number(incidentId), bounded);
+  }
+
+  // ---------- group snapshots ----------
+  createGroupSnapshot({ groupId, source = 'member-sync', complete = false, roleCoverage = 'highest-visible-role', members = [], roles = [], note = null }) {
+    const ts = nowIso();
+    const db = this.db;
+    db.exec('BEGIN IMMEDIATE');
+    try {
+      const result = db.prepare(
+        'INSERT INTO group_snapshots (group_id, source, complete, role_coverage, member_count, role_count, note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)',
+      ).run(Number(groupId), String(source), complete ? 1 : 0, String(roleCoverage), members.length, roles.length, note, ts);
+      const snapshotId = Number(result.lastInsertRowid);
+      const addRole = db.prepare(
+        'INSERT OR REPLACE INTO group_snapshot_roles (snapshot_id, role_id, name, rank) VALUES (?, ?, ?, ?)',
+      );
+      for (const role of roles) {
+        const id = Number(role.id ?? role.roleId);
+        if (!Number.isSafeInteger(id) || id <= 0) continue;
+        addRole.run(snapshotId, id, String(role.name ?? 'Unknown role'), Number(role.rank) || 0);
+      }
+      const addMember = db.prepare(
+        'INSERT OR REPLACE INTO group_snapshot_members (snapshot_id, user_id, username, display_name, role_id, role_name, rank) VALUES (?, ?, ?, ?, ?, ?, ?)',
+      );
+      for (const member of members) {
+        const id = Number(member.userId ?? member.user_id);
+        if (!Number.isSafeInteger(id) || id <= 0) continue;
+        addMember.run(
+          snapshotId,
+          id,
+          member.username ?? null,
+          member.displayName ?? member.display_name ?? null,
+          member.roleId === undefined && member.role_id === undefined ? null : Number(member.roleId ?? member.role_id),
+          member.roleName ?? member.role_name ?? null,
+          member.rank === undefined || member.rank === null ? null : Number(member.rank),
+        );
+      }
+      db.exec('COMMIT');
+      return this.getGroupSnapshotSummary(snapshotId);
+    } catch (err) {
+      db.exec('ROLLBACK');
+      throw err;
+    }
+  }
+
+  getGroupSnapshotSummary(id) {
+    const row = this.db.prepare('SELECT * FROM group_snapshots WHERE id = ?').get(Number(id));
+    return row ? { ...row, complete: Boolean(row.complete) } : null;
+  }
+
+  listGroupSnapshots(groupId, limit = 50) {
+    const bounded = Math.max(1, Math.min(100, Math.trunc(Number(limit) || 50)));
+    return this.db.prepare(
+      'SELECT * FROM group_snapshots WHERE group_id = ? ORDER BY created_at DESC, id DESC LIMIT ?',
+    ).all(Number(groupId), bounded).map((row) => ({ ...row, complete: Boolean(row.complete) }));
+  }
+
+  getGroupSnapshot(id) {
+    const snapshot = this.getGroupSnapshotSummary(id);
+    if (!snapshot) return null;
+    const roles = this.db.prepare('SELECT role_id AS id, name, rank FROM group_snapshot_roles WHERE snapshot_id = ? ORDER BY rank ASC').all(Number(id));
+    const members = this.db.prepare(
+      'SELECT user_id AS userId, username, display_name AS displayName, role_id AS roleId, role_name AS roleName, rank FROM group_snapshot_members WHERE snapshot_id = ? ORDER BY user_id ASC',
+    ).all(Number(id));
+    return { snapshot, roles, members };
+  }
+
+  compareGroupSnapshots(groupId, fromId, toId) {
+    const from = this.getGroupSnapshot(fromId);
+    const to = this.getGroupSnapshot(toId);
+    if (!from || !to || from.snapshot.group_id !== Number(groupId) || to.snapshot.group_id !== Number(groupId)) return null;
+    const before = new Map(from.members.map((member) => [Number(member.userId), member]));
+    const after = new Map(to.members.map((member) => [Number(member.userId), member]));
+    const added = [];
+    const removed = [];
+    const changed = [];
+    let unchanged = 0;
+    for (const [userId, current] of after) {
+      const previous = before.get(userId);
+      if (!previous) {
+        added.push(current);
+      } else if (Number(previous.roleId ?? 0) !== Number(current.roleId ?? 0)) {
+        changed.push({ userId, username: current.username ?? previous.username, before: previous, after: current });
+      } else {
+        unchanged += 1;
+      }
+    }
+    for (const [userId, previous] of before) {
+      if (!after.has(userId)) removed.push(previous);
+    }
+    return {
+      from: from.snapshot,
+      to: to.snapshot,
+      totals: { added: added.length, removed: removed.length, changed: changed.length, unchanged },
+      added,
+      removed,
+      changed,
+    };
   }
 
   // ---------- staff activity ----------
@@ -550,7 +680,9 @@ export class Store {
     const numeric = Number(id);
     this.db.prepare('DELETE FROM groups WHERE id = ?').run(numeric);
     this.db.prepare('DELETE FROM incident_events WHERE incident_id IN (SELECT id FROM incidents WHERE group_id = ?)').run(numeric);
-    for (const table of ['roles', 'members', 'actions', 'alerts', 'reverts', 'recovery', 'incident_archive', 'incidents', 'approvals']) {
+    this.db.prepare('DELETE FROM group_snapshot_members WHERE snapshot_id IN (SELECT id FROM group_snapshots WHERE group_id = ?)').run(numeric);
+    this.db.prepare('DELETE FROM group_snapshot_roles WHERE snapshot_id IN (SELECT id FROM group_snapshots WHERE group_id = ?)').run(numeric);
+    for (const table of ['roles', 'members', 'actions', 'alerts', 'reverts', 'recovery', 'incident_archive', 'incidents', 'approvals', 'group_snapshots']) {
       this.db.prepare(`DELETE FROM ${table} WHERE group_id = ?`).run(numeric);
     }
     this.db.prepare('DELETE FROM settings WHERE key = ?').run(`incident.draft.${numeric}`);
