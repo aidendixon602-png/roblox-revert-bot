@@ -172,3 +172,46 @@ test('bot rank respects protected users and rotating token invalidates the old t
   assert.equal((await execute(botRoot, botPlan.previewId, { auth: null, bearer: newToken })).status, 400);
   assert.equal(mock.state.roleWriteAttempts, 0);
 });
+
+
+test('bulk role changes require a different administrator approval', async () => {
+  const requestRes = await request('/api/groups/555/approvals', {
+    body: { operation: 'add', roleId: 3, users: [1, 2] },
+  });
+  assert.equal(requestRes.status, 201);
+  const requestData = await requestRes.json();
+  const approvalId = requestData.approval.id;
+  assert.equal(requestData.approval.status, 'pending');
+  assert.deepEqual(requestData.approval.payload.users, [1, 2]);
+
+  const selfApproval = await request('/api/approvals/' + approvalId + '/approve', { body: {} });
+  assert.equal(selfApproval.status, 403);
+  assert.equal(mock.state.assignCalls.length, 0);
+
+  const account = await request('/api/admin/users', {
+    body: { username: 'second.admin', password: 'secondary-password-123', role: 'administrator' },
+  });
+  assert.equal(account.status, 201);
+
+  const login = await fetch(`${origin}/api/login`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ username: 'second.admin', password: 'secondary-password-123' }),
+  });
+  assert.equal(login.status, 200);
+  const secondCookie = login.headers.get('set-cookie').split(';')[0];
+
+  const approved = await request('/api/approvals/' + approvalId + '/approve', {
+    auth: secondCookie,
+    body: { note: 'Reviewed target list.' },
+  });
+  assert.equal(approved.status, 200);
+  const result = await approved.json();
+  assert.equal(result.approval.status, 'completed');
+  assert.equal(result.result.results.filter((entry) => entry.status === 'success').length, 2);
+  assert.equal(mock.state.assignCalls.length, 2);
+
+  const directPlan = await (await preview(root, { users: [1, 2], roleId: 3, operation: 'add' })).json();
+  const directBulk = await execute(root, directPlan.previewId);
+  assert.equal(directBulk.status, 403);
+});
