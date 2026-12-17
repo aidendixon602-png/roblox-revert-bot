@@ -35,6 +35,9 @@ run yourself.
 | **Re-ranking** | Single or bulk rank up to 100 users at once, by username or user id. Kick from the member list. |
 | **Protection policy** | Per-group thresholds, trusted actors, watch list, dry-run mode, auto-revert on/off. |
 | **Recovery queue** | Members removed during a raid are tracked so you can put them back. |
+| **Multi-user access control** | Separate Owner, Administrator, Moderator, and Auditor accounts with server-enforced permissions and an access history. |
+| **Incident Center** | Correlates repeated detections into persistent incidents with timelines, responder notes, and resolution states. |
+| **Staff activity** | Audit-backed summaries of staff actions, rank changes, removals, flagged events, and reverts. |
 | **Bot API** | Bearer-token REST API so a Discord bot or script can rank people. |
 | **Zero dependencies** | Pure Node.js 22+ (built-in `node:sqlite`, `fetch`, `node:test`). No `npm install` needed. |
 
@@ -190,6 +193,33 @@ The dashboard's **Ranking → Add or remove a role** offers the same previewed
 operations without replacing other roles. Preview does not write; execution is a
 real write regardless of the group's dry-run policy. Test on one user first.
 
+## Dashboard access control
+
+The first-run administrator is migrated to the **Owner** account. From **Access control**, the Owner can create Administrator, Moderator, and Auditor accounts, change roles, disable accounts, reset temporary passwords, and review administrative access history.
+
+Permissions are checked by the server on every request. Hiding a dashboard control is not treated as authorization. The Owner account cannot be disabled or demoted from the account-management page. New staff accounts require a temporary password of at least 12 characters.
+
+| Role | Access |
+| --- | --- |
+| Owner | Full access, including account administration |
+| Administrator | Group configuration, protection, ranking, incidents, recovery, and settings |
+| Moderator | Dashboard and audit review, alerts, incident viewing, and recovery permissions explicitly granted by route policy |
+| Auditor | Read-only dashboard, audit, and incident review |
+
+Every account should use its own login. Do not share the Owner credentials.
+
+## Incident Center and staff activity
+
+Security findings are correlated into persistent incidents. Repeated findings for the same actor or target update the active incident instead of creating an unrelated entry each time. The Incident Center records severity, status, actor/target IDs, first and last seen times, detection events, responder notes, and resolution summaries.
+
+Available incident statuses are Open, Investigating, Contained, Resolved, and False Positive. Incident notes and status changes are attributed to the dashboard account that made them.
+
+**Staff activity** summarizes actions already present in the Roblox audit cache. It reports rank changes, removals, flagged actions, reverts, and last activity. High activity is a review signal, not proof of misconduct.
+
+## Platform expansion plan
+
+The full staged plan, including two-person approvals, group snapshots, advanced member profiles, scoped API tokens, credential encryption, backups, diagnostics, and a Discord companion, is maintained in [docs/PLATFORM_EXPANSION.md](docs/PLATFORM_EXPANSION.md). Features not shown in the current dashboard should be treated as planned, not available.
+
 ## Configuration
 
 All settings are environment variables (or `.env`):
@@ -233,8 +263,8 @@ over dashboard password changes when the bot restarts.
 
 ## Security notes
 
-- Single-admin authentication with scrypt password hashing and HttpOnly, SameSite=Lax session
-  cookies. Login is rate-limited per IP.
+- Multi-user dashboard authentication with Owner, Administrator, Moderator, and Auditor roles. Passwords use scrypt hashing; sessions use HttpOnly, SameSite=Lax cookies and login is rate-limited per IP.
+- Access-control changes and successful dashboard sign-ins are recorded in a separate administrative history. Disabled accounts are rejected on their next request.
 - State-changing requests are rejected when the `Origin` header doesn't match the host.
 - Credentials (API key, cookie) are never returned to the browser — the API masks them.
 - The dashboard has no third-party scripts, CDNs, or fonts. It is fully self-contained.
