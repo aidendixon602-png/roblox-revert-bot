@@ -587,6 +587,32 @@ export class Store {
     }
   }
 
+  getDatabaseDiagnostics() {
+    let integrity = 'unknown';
+    let integrityDetails = [];
+    try {
+      integrityDetails = this.db.prepare('PRAGMA quick_check').all();
+      integrity = integrityDetails.length === 1 && Object.values(integrityDetails[0])[0] === 'ok' ? 'ok' : 'warning';
+    } catch (err) {
+      integrity = 'error';
+      integrityDetails = [{ error: err.message }];
+    }
+    let fileSizeBytes = null;
+    try {
+      if (this.file !== ':memory:') fileSizeBytes = fs.statSync(this.file).size;
+    } catch { /* In-memory or not-yet-created database. */ }
+    return {
+      integrity,
+      integrityDetails,
+      fileSizeBytes,
+      groupCount: this.db.prepare('SELECT COUNT(*) AS count FROM groups').get().count,
+      actionCount: this.db.prepare('SELECT COUNT(*) AS count FROM actions').get().count,
+      incidentCount: this.db.prepare('SELECT COUNT(*) AS count FROM incidents').get().count,
+      snapshotCount: this.db.prepare('SELECT COUNT(*) AS count FROM group_snapshots').get().count,
+      pendingApprovalCount: this.db.prepare("SELECT COUNT(*) AS count FROM approvals WHERE status = 'pending' AND expires_at > ?").get(nowIso()).count,
+    };
+  }
+
   close() {
     this.db.close();
   }
