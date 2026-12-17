@@ -1263,9 +1263,13 @@ export function buildRoutes({ store, monitor, joinGate, backupScheduler = null, 
       const lastPolledAt = group.lastPolledAt ?? null;
       const ageSeconds = lastPolledAt ? Math.max(0, Math.round((now - Date.parse(lastPolledAt)) / 1000)) : null;
       const status = !group.enabled ? 'disabled'
+        : group.authStatus === 'manual_required' ? 'auth_required'
+        : group.connectionStatus === 'degraded' ? 'degraded'
+        : group.connectionStatus === 'retrying' ? 'retrying'
         : group.lastError ? 'error'
         : !lastPolledAt ? 'waiting'
         : ageSeconds > intervalSeconds * 10 ? 'stale'
+        : group.connectionStatus === 'limited' ? 'limited'
         : 'healthy';
       return {
         id: group.id,
