@@ -155,7 +155,9 @@ This endpoint requires the Administrator or Owner role. It does not return API k
 - `GET /api/backups` lists locally saved backups.
 - `POST /api/backups` creates a consistent SQLite backup, verifies it with `PRAGMA quick_check`, applies retention (1–100, default 10), and records the action in the access history.
 
-Both endpoints are Owner-only. Files are stored in a `backups/` folder beside the database and are written with restrictive local file permissions. Backups include the database's sensitive group credentials and operational history. They do not include the `.env` file or the credential-encryption key. Keep those separately. Restore and scheduled backup automation are not yet available.
+Both endpoints are Owner-only. Files are stored in a `backups/` folder beside the database and are written with restrictive local file permissions. Backups include the database's sensitive group credentials and operational history. They do not include the `.env` file or the credential-encryption key. Keep those separately.
+
+Scheduled backups run every `BACKUP_INTERVAL_HOURS` hours (default 24; set 0 to disable) and retain `BACKUP_RETENTION` files (default 10). The Diagnostics endpoint reports scheduler status. Restore validation is not yet available.
 
 
 ## Scoped API tokens
