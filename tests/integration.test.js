@@ -124,11 +124,13 @@ test('role refresh failures report the real cause and halt polling until roles a
     assert.equal(store.listRoles(555).length, mock.ROLES.length, 'cached roles remain intact');
     assert.equal(mockRoblox.state.roleWriteAttempts, 0);
     mockRoblox.state.roleReadStatus = 0;
+    monitor.resetGroupConnection(555);
     mockRoblox.state.emptyRoles = true;
     await monitor.tick();
     assert.match(store.getGroup(555).lastError, /Roblox returned no roles/);
     assert.equal(store.listActions(555).total, 0);
     mockRoblox.state.emptyRoles = false;
+    monitor.resetGroupConnection(555);
     await monitor.tick();
     assert.equal(store.getGroup(555).lastError, null);
     assert.equal(store.listActions(555).total, 1, 'polling resumes when role refresh succeeds');
@@ -165,10 +167,12 @@ test('invalid key with an audit cookie falls back to reads without automatic rev
     assert.match(store.getGroup(555).lastError, /Roblox returned no roles/);
     assert.equal(mockRoblox.state.rankCalls.length, 0);
     mockRoblox.state.emptyRoles = false;
+    monitor.resetGroupConnection(555);
     mockRoblox.state.roleReadStatus = 403;
     await monitor.tick();
     assert.match(store.getGroup(555).lastError, /auto-reverts paused/);
     mockRoblox.state.auditCookieStatus = 401;
+    monitor.resetGroupConnection(555);
     await monitor.tick();
     assert.match(store.getGroup(555).lastError, /Invalid cookie/);
     assert.equal(mockRoblox.state.rankCalls.length, 0);
