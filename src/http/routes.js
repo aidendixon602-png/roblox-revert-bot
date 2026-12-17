@@ -459,6 +459,21 @@ export function buildRoutes({ store, monitor, joinGate, config }) {
     sendJson(ctx.res, 200, await readMemberRoles(freshGroup(ctx.params.id), ctx.params.userId));
   });
 
+  // ---- staff activity ----
+  r.get('/api/groups/:id/staff-activity', authenticated, async (ctx) => {
+    const group = freshGroup(ctx.params.id);
+    const days = Math.max(1, Math.min(365, Math.trunc(Number(ctx.query.get('days')) || 30)));
+    const since = new Date(Date.now() - days * 86_400_000).toISOString();
+    const staff = store.listStaffActivity(group.id, { since, limit: 100 });
+    const totals = staff.reduce((sum, row) => ({
+      actions: sum.actions + Number(row.total_actions || 0),
+      rankChanges: sum.rankChanges + Number(row.rank_changes || 0),
+      removals: sum.removals + Number(row.removals || 0),
+      flagged: sum.flagged + Number(row.flagged_actions || 0),
+    }), { actions: 0, rankChanges: 0, removals: 0, flagged: 0 });
+    sendJson(ctx.res, 200, { groupId: group.id, days, since, staff, totals });
+  });
+
   // ---- audit log ----
   r.get('/api/groups/:id/audit', authenticated, async (ctx) => {
     const group = freshGroup(ctx.params.id);
