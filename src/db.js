@@ -300,6 +300,9 @@ export class Store {
     this.db.exec('PRAGMA journal_mode = WAL;');
     this.db.exec('PRAGMA foreign_keys = ON;');
     this.db.exec(SCHEMA);
+    const restartNote = 'The process restarted while this approval was executing. Verify live Roblox state before attempting any further action.';
+    this.db.prepare("UPDATE approvals SET status = 'unknown', decision_note = COALESCE(decision_note, ?), result = COALESCE(result, ?), updated_at = ?, decided_at = ? WHERE status = 'processing'")
+      .run(restartNote, JSON.stringify({ status: 'unknown', verificationRequired: true, message: restartNote }), nowIso(), nowIso());
     if (hasCredentialEncryptionKey()) this.migrateCredentialStorage();
   }
 
@@ -613,6 +616,14 @@ export class Store {
       'INSERT INTO approvals (group_id, operation, payload, preview, requester_id, requester_username, status, created_at, expires_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)',
     ).run(Number(groupId), String(operation), JSON.stringify(payload), preview === null ? null : JSON.stringify(preview), Number(requesterId), String(requesterUsername), 'pending', ts, expiresAt, ts);
     return this.getApproval(Number(result.lastInsertRowid));
+  }
+
+  claimApproval(id, { approverId, approverUsername }) {
+    const ts = nowIso();
+    const result = this.db.prepare(
+      "UPDATE approvals SET status = 'processing', approver_id = ?, approver_username = ?, updated_at = ? WHERE id = ? AND status = 'pending' AND expires_at > ?",
+    ).run(Number(approverId), String(approverUsername), ts, Number(id), ts);
+    return Number(result.changes) === 1;
   }
 
   getApproval(id) {
